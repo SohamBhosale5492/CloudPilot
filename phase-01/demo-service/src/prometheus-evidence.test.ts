@@ -4,8 +4,14 @@ import type { RequestMetricRequirement } from "./evaluation";
 import { evaluateRequestMetricRequirement } from "./evaluation";
 import {
   buildPrometheusRequestMetricQuery,
-  collectPrometheusRequestMetricEvidence
+  collectPrometheusRequestMetricEvidence as collectRawPrometheusEvidence,
+  type PrometheusEvidenceOptions
 } from "./prometheus-evidence";
+import { createTrustedLocalPolicy } from "./telemetry-network-policy";
+
+const localPrometheusPolicy = createTrustedLocalPolicy(["http://localhost:9090", "http://127.0.0.1:9090"]);
+const collectPrometheusRequestMetricEvidence = (opts: PrometheusEvidenceOptions) =>
+  collectRawPrometheusEvidence({ telemetryNetworkPolicy: localPrometheusPolicy, ...opts });
 
 const requirement: RequestMetricRequirement = {
   id: "REQ-HTTP-DEMO-METRIC",
@@ -246,11 +252,21 @@ test("accepts an aggregated result without the Prometheus metric-name label", as
   }]);
 });
 
+function emptyDiagnosticResponses(): Response[] {
+  return [
+    jsonResponse(vectorResponse([])), // raw count_over_time check
+    jsonResponse(vectorResponse([])), // service activity check
+    jsonResponse(vectorResponse([])), // target start time check
+    jsonResponse(vectorResponse([]))  // historical 7d check
+  ];
+}
+
 test("empty successful metric results remain complete empty evidence, not a fabricated metric", async () => {
   const evidence = await collectWithResponses([
     jsonResponse(coverageResult()),
     jsonResponse(vectorResponse([])),
-    jsonResponse(vectorResponse([]))
+    jsonResponse(vectorResponse([])),
+    ...emptyDiagnosticResponses()
   ]);
   const finding = evaluateRequestMetricRequirement({
     requirement,
@@ -261,6 +277,7 @@ test("empty successful metric results remain complete empty evidence, not a fabr
   assert.equal(evidence.available, true);
   assert.equal(evidence.complete, true);
   assert.deepEqual(evidence.samples, []);
+  assert.equal(evidence.seriesState, "missing");
   assert.equal(finding.outcome, "gap");
 });
 
@@ -282,7 +299,8 @@ test("empty successful query is complete only when scrape coverage is healthy", 
   const evidence = await collectWithResponses([
     jsonResponse(coverageResult()),
     jsonResponse(vectorResponse([])),
-    jsonResponse(vectorResponse([]))
+    jsonResponse(vectorResponse([])),
+    ...emptyDiagnosticResponses()
   ]);
 
   assert.equal(evidence.available, true);
@@ -377,7 +395,8 @@ test("coverage accepts a different non-empty Collector instance name", async () 
       values: coverageValues()
     })),
     jsonResponse(vectorResponse([])),
-    jsonResponse(vectorResponse([]))
+    jsonResponse(vectorResponse([])),
+    ...emptyDiagnosticResponses()
   ]);
 
   assert.equal(evidence.available, true);
@@ -465,7 +484,8 @@ test("custom scrape step coverage is complete when samples match the configured 
         values: coverageValues(1791892740, 1791892800, 10)
       })),
       jsonResponse(vectorResponse([])),
-      jsonResponse(vectorResponse([]))
+      jsonResponse(vectorResponse([])),
+      ...emptyDiagnosticResponses()
     ])
   });
 
@@ -999,3 +1019,304 @@ test("service_name fallback preserves coverage, freshness validation, and unavai
   assert.equal(failedFallbackEvidence.available, false);
   assert.equal(failedFallbackEvidence.complete, false);
 });
+
+test("collects direct-scraped API Gateway and Product Service metrics via service/exported_service fallback and distinguishes missing Order Service metric", async () => {
+  const gatewayReq: RequestMetricRequirement = {
+    id: "store-api-gateway-requests",
+    serviceName: "api-gateway",
+    metricName: "store_http_requests_total",
+    route: "/api/products",
+    method: "GET",
+    minimumCount: 1,
+    maxEvidenceAgeMs: 60_000
+  };
+  const productReq: RequestMetricRequirement = {
+    id: "store-product-views",
+    serviceName: "product-service",
+    metricName: "store_product_views_total",
+    route: "/products",
+    method: "GET",
+    minimumCount: 1,
+    maxEvidenceAgeMs: 60_000
+  };
+  const orderReq: RequestMetricRequirement = {
+    id: "store-orders-placed",
+    serviceName: "order-service",
+    metricName: "store_orders_placed_total",
+    route: "/orders",
+    method: "POST",
+    minimumCount: 1,
+    maxEvidenceAgeMs: 60_000
+  };
+
+  // 1. API Gateway metric scraped directly from api-gateway:4000
+  const gatewayUrls: URL[] = [];
+  const gatewayEvidence = await collectPrometheusRequestMetricEvidence({
+    baseUrl: "http://127.0.0.1:9090",
+    requirement: gatewayReq,
+    collectionWindowSeconds: 60,
+    timeoutMs: 1000,
+    evaluatedAt,
+    collectedAt,
+    fetchImpl: async (input) => {
+      gatewayUrls.push(input as URL);
+      if (gatewayUrls.length === 1) return jsonResponse(coverageResult());
+      if (gatewayUrls.length === 2) return jsonResponse(vectorResponse([]));
+      return jsonResponse(vectorResponse([{
+        metric: {
+          exported_service: "api-gateway",
+          service: "api-gateway",
+          job: "api-gateway",
+          instance: "api-gateway:4000",
+          route: "/api/products",
+          method: "GET",
+          status_code: "200"
+        },
+        value: [1791892800, "3"]
+      }]));
+    }
+  });
+
+  assert.equal(gatewayUrls.length, 3);
+  assert.match(gatewayUrls[2]?.searchParams.get("query") ?? "", /service="api-gateway"/);
+  assert.match(gatewayUrls[2]?.searchParams.get("query") ?? "", /exported_service="api-gateway"/);
+  assert.equal(gatewayEvidence.available, true);
+  assert.equal(gatewayEvidence.complete, true);
+  assert.deepEqual(gatewayEvidence.samples, [{
+    metricName: "store_http_requests_total",
+    labels: { serviceName: "api-gateway", route: "/api/products", method: "GET", statusCode: "200" },
+    value: 3
+  }]);
+  assert.equal(evaluateRequestMetricRequirement({
+    requirement: gatewayReq,
+    evidence: gatewayEvidence,
+    evaluatedAt: evaluatedAt.toISOString()
+  }).outcome, "pass");
+
+  // 2. Product Service metric without status_code label (product_id aggregated away by sum by)
+  const productEvidence = await collectPrometheusRequestMetricEvidence({
+    baseUrl: "http://127.0.0.1:9090",
+    requirement: productReq,
+    collectionWindowSeconds: 60,
+    timeoutMs: 1000,
+    evaluatedAt,
+    collectedAt,
+    fetchImpl: fetchSequence([
+      jsonResponse(coverageResult()),
+      jsonResponse(vectorResponse([])),
+      jsonResponse(vectorResponse([{
+        metric: {
+          exported_service: "product-service",
+          service: "product-service",
+          job: "product-service",
+          instance: "product-service:4001",
+          route: "/products",
+          method: "GET"
+        },
+        value: [1791892800, "4"]
+      }]))
+    ])
+  });
+
+  assert.equal(productEvidence.available, true);
+  assert.equal(productEvidence.complete, true);
+  assert.deepEqual(productEvidence.samples, [{
+    metricName: "store_product_views_total",
+    labels: { serviceName: "product-service", route: "/products", method: "GET", statusCode: undefined },
+    value: 4
+  }]);
+  assert.equal(evaluateRequestMetricRequirement({
+    requirement: productReq,
+    evidence: productEvidence,
+    evaluatedAt: evaluatedAt.toISOString()
+  }).outcome, "pass");
+
+  // 3. Genuinely missing Order Service metric -> available=true, complete=true, samples=[] -> gap
+  const orderEvidence = await collectPrometheusRequestMetricEvidence({
+    baseUrl: "http://127.0.0.1:9090",
+    requirement: orderReq,
+    collectionWindowSeconds: 60,
+    timeoutMs: 1000,
+    evaluatedAt,
+    collectedAt,
+    fetchImpl: fetchSequence([
+      jsonResponse(coverageResult()),
+      jsonResponse(vectorResponse([])),
+      jsonResponse(vectorResponse([])),
+      ...emptyDiagnosticResponses()
+    ])
+  });
+
+  assert.equal(orderEvidence.available, true);
+  assert.equal(orderEvidence.complete, true);
+  assert.deepEqual(orderEvidence.samples, []);
+  assert.equal(evaluateRequestMetricRequirement({
+    requirement: orderReq,
+    evidence: orderEvidence,
+    evaluatedAt: evaluatedAt.toISOString()
+  }).outcome, "gap");
+
+  // 4. Conflicting service/exported_service aliases fail closed as partial incomplete evidence
+  const conflictingDirectEvidence = await collectPrometheusRequestMetricEvidence({
+    baseUrl: "http://127.0.0.1:9090",
+    requirement: gatewayReq,
+    collectionWindowSeconds: 60,
+    timeoutMs: 1000,
+    evaluatedAt,
+    collectedAt,
+    fetchImpl: fetchSequence([
+      jsonResponse(coverageResult()),
+      jsonResponse(vectorResponse([])),
+      jsonResponse(vectorResponse([{
+        metric: {
+          exported_service: "other-service",
+          service: "api-gateway",
+          job: "api-gateway",
+          instance: "api-gateway:4000",
+          route: "/api/products",
+          method: "GET",
+          status_code: "200"
+        },
+        value: [1791892800, "3"]
+      }]))
+    ])
+  });
+
+  assert.equal(conflictingDirectEvidence.available, true);
+  assert.equal(conflictingDirectEvidence.complete, false);
+  assert.deepEqual(conflictingDirectEvidence.samples, []);
+  assert.equal(evaluateRequestMetricRequirement({
+    requirement: gatewayReq,
+    evidence: conflictingDirectEvidence,
+    evaluatedAt: evaluatedAt.toISOString()
+  }).outcome, "unknown");
+});
+
+test("classifies empty increase() with matching raw metric (< 2 scrapes) as inconclusive insufficient_samples", async () => {
+  const evidence = await collectWithResponses([
+    jsonResponse(coverageResult()),
+    jsonResponse(vectorResponse([])),
+    jsonResponse(vectorResponse([])),
+    jsonResponse(vectorResponse([vectorResult("1")]))
+  ]);
+  const finding = evaluateRequestMetricRequirement({
+    requirement,
+    evidence,
+    evaluatedAt: evaluatedAt.toISOString()
+  });
+
+  assert.equal(evidence.available, true);
+  assert.equal(evidence.complete, true);
+  assert.equal(evidence.seriesState, "insufficient_samples");
+  assert.equal(evidence.rawSeriesCount, 1);
+  assert.equal(finding.outcome, "inconclusive");
+  assert.match(finding.observed, /insufficient samples/i);
+});
+
+test("classifies post-reboot target warm-up with zero request activity as inconclusive rather than gap", async () => {
+  const rebootQueryTime = new Date(1795963590 * 1000);
+  const serviceStartEpoch = 1795963366; // 224s before 300s scan window (mirrors scan 86ad8f7e)
+  const gatewayReq: RequestMetricRequirement = {
+    id: "gateway-request-metric",
+    serviceName: "api-gateway",
+    metricName: "store_http_requests_total",
+    route: "/api/products",
+    method: "GET",
+    minimumCount: 1,
+    maxEvidenceAgeMs: 60_000
+  };
+
+  const evidence = await collectPrometheusRequestMetricEvidence({
+    baseUrl: "http://127.0.0.1:9090",
+    requirement: gatewayReq,
+    collectionWindowSeconds: 300,
+    timeoutMs: 1000,
+    evaluatedAt: rebootQueryTime,
+    collectedAt: rebootQueryTime,
+    fetchImpl: fetchSequence([
+      jsonResponse(coverageResultWithSeries({
+        metric: { job: "otel-collector", instance: "otel-collector:8889" },
+        values: coverageValues(1795963290, 1795963590)
+      })),
+      jsonResponse(vectorResponse([])),
+      jsonResponse(vectorResponse([])),
+      jsonResponse(vectorResponse([])), // raw check empty
+      jsonResponse(vectorResponse([])), // no service traffic since restart
+      jsonResponse(vectorResponse([{ metric: {}, value: [1795963590, String(serviceStartEpoch)] }])),
+      jsonResponse(vectorResponse([{ metric: { route: "/api/products" }, value: [1795963590, "474"] }]))
+    ])
+  });
+
+  const finding = evaluateRequestMetricRequirement({
+    requirement: gatewayReq,
+    evidence,
+    evaluatedAt: rebootQueryTime.toISOString()
+  });
+
+  assert.equal(evidence.seriesState, "warming_up");
+  assert.equal(finding.outcome, "inconclusive");
+  assert.match(finding.reason, /224s ago/i);
+});
+
+test("classifies idle post-restart service past warm-up with historical series and zero traffic as inconclusive", async () => {
+  const targetStartPastWindow = evaluatedAt.getTime() / 1000 - 1800;
+  const evidence = await collectWithResponses([
+    jsonResponse(coverageResult()),
+    jsonResponse(vectorResponse([])),
+    jsonResponse(vectorResponse([])),
+    jsonResponse(vectorResponse([])), // raw check empty
+    jsonResponse(vectorResponse([])), // zero service traffic in window
+    jsonResponse(vectorResponse([{ metric: {}, value: [evaluatedAt.getTime() / 1000, String(targetStartPastWindow)] }])),
+    jsonResponse(vectorResponse([{ metric: { route: "/api/demo" }, value: [evaluatedAt.getTime() / 1000, "120"] }]))
+  ]);
+  const finding = evaluateRequestMetricRequirement({
+    requirement,
+    evidence,
+    evaluatedAt: evaluatedAt.toISOString()
+  });
+
+  assert.equal(evidence.seriesState, "idle_after_restart");
+  assert.equal(finding.outcome, "inconclusive");
+});
+
+test("detects actual configuration regression as gap when route traffic runs after restart while metric stays absent", async () => {
+  const orderReq: RequestMetricRequirement = {
+    id: "store_orders_placed_total",
+    serviceName: "order-service",
+    metricName: "store_orders_placed_total",
+    route: "/orders",
+    method: "POST",
+    minimumCount: 1,
+    maxEvidenceAgeMs: 60_000
+  };
+  const recentStart = evaluatedAt.getTime() / 1000 - 45;
+  const evidence = await collectPrometheusRequestMetricEvidence({
+    baseUrl: "http://127.0.0.1:9090",
+    requirement: orderReq,
+    collectionWindowSeconds: 60,
+    timeoutMs: 1000,
+    evaluatedAt,
+    collectedAt,
+    fetchImpl: fetchSequence([
+      jsonResponse(coverageResult()),
+      jsonResponse(vectorResponse([])),
+      jsonResponse(vectorResponse([])),
+      jsonResponse(vectorResponse([])), // store_orders_placed_total raw empty
+      jsonResponse(vectorResponse([{
+        metric: { service: "order-service", route: "/orders", method: "POST" },
+        value: [evaluatedAt.getTime() / 1000, "3"]
+      }])), // POST /orders HTTP requests ARE observed
+      jsonResponse(vectorResponse([{ metric: {}, value: [evaluatedAt.getTime() / 1000, String(recentStart)] }])),
+      jsonResponse(vectorResponse([{ metric: { route: "/orders", method: "POST" }, value: [evaluatedAt.getTime() / 1000, "99"] }]))
+    ])
+  });
+  const finding = evaluateRequestMetricRequirement({
+    requirement: orderReq,
+    evidence,
+    evaluatedAt: evaluatedAt.toISOString()
+  });
+
+  assert.equal(evidence.seriesState, "missing");
+  assert.equal(finding.outcome, "gap");
+});
+

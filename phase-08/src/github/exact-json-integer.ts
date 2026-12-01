@@ -111,3 +111,17 @@ function skipJsonValue(value: string, start: number): number {
   const end = primitiveEnd(value, start);
   return end > start ? end : -1;
 }
+
+/** Validates and normalizes positive signed 64-bit GitHub IDs from parsed JSON or decimal tokens. */
+export function parsePositiveGitHubId(value: unknown): string | null {
+  let raw: string | null = null;
+  if (typeof value === "string" && /^[1-9]\d{0,18}$/.test(value)) raw = value;
+  else if (typeof value === "number" && Number.isSafeInteger(value) && value > 0) raw = String(value);
+  if (!raw) return null;
+  try {
+    const parsed = BigInt(raw);
+    return parsed > 0n && parsed <= 9_223_372_036_854_775_807n ? parsed.toString() : null;
+  } catch {
+    return null;
+  }
+}

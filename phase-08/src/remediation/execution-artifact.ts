@@ -210,6 +210,134 @@ export function renderExecutionArtifact(input: {
   };
   return sealExecutionArtifact(artifact);
 }
+export interface ArtifactDiffPreview {
+  format: "unified";
+  filePath: string;
+  operation: "create" | "update";
+  addedLines: number;
+  removedLines: number;
+  unifiedDiff: string;
+  truncated: boolean;
+}
+
+function splitDiffLines(text: string): string[] {
+  if (text.length === 0) return [];
+  const normalized = text.replace(/\r\n/g, "\n");
+  const lines = normalized.split("\n");
+  if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
+  return lines;
+}
+
+export function buildArtifactDiffPreview(artifact: RemediationExecutionArtifact): ArtifactDiffPreview {
+  const beforeText = artifact.operation === "update" && artifact.originalContentBase64
+    ? Buffer.from(artifact.originalContentBase64, "base64").toString("utf8")
+    : "";
+  const afterText = artifact.renderedContent;
+  const before = splitDiffLines(beforeText);
+  const after = splitDiffLines(afterText);
+
+  type DiffOp = { kind: "equal" | "remove" | "add"; line: string };
+  const ops: DiffOp[] = [];
+  if (before.length * after.length > 250_000) {
+    for (const line of before) ops.push({ kind: "remove", line });
+    for (const line of after) ops.push({ kind: "add", line });
+  } else {
+    const m = before.length;
+    const n = after.length;
+    const dp: number[][] = Array.from({ length: m + 1 }, () => new Array<number>(n + 1).fill(0));
+    for (let i = m - 1; i >= 0; i -= 1) {
+      for (let j = n - 1; j >= 0; j -= 1) {
+        dp[i][j] = before[i] === after[j]
+          ? dp[i + 1][j + 1] + 1
+          : Math.max(dp[i + 1][j], dp[i][j + 1]);
+      }
+    }
+    let i = 0;
+    let j = 0;
+    while (i < m && j < n) {
+      if (before[i] === after[j]) {
+        ops.push({ kind: "equal", line: before[i] });
+        i += 1;
+        j += 1;
+      } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+        ops.push({ kind: "remove", line: before[i] });
+        i += 1;
+      } else {
+        ops.push({ kind: "add", line: after[j] });
+        j += 1;
+      }
+    }
+    while (i < m) { ops.push({ kind: "remove", line: before[i] }); i += 1; }
+    while (j < n) { ops.push({ kind: "add", line: after[j] }); j += 1; }
+  }
+
+  let addedLines = 0;
+  let removedLines = 0;
+  for (const op of ops) {
+    if (op.kind === "add") addedLines += 1;
+    else if (op.kind === "remove") removedLines += 1;
+  }
+
+  const headerOld = artifact.operation === "create" ? "--- /dev/null" : `--- a/${artifact.filePath}`;
+  const headerNew = `+++ b/${artifact.filePath}`;
+  const linesOut: string[] = [headerOld, headerNew];
+  if (addedLines === 0 && removedLines === 0) {
+    linesOut.push("(no line differences)");
+  } else {
+    const context = 3;
+    const changed = ops.map((op) => op.kind !== "equal");
+    let idx = 0;
+    while (idx < ops.length) {
+      if (!changed[idx]) { idx += 1; continue; }
+      const start = Math.max(0, idx - context);
+      let end = Math.min(ops.length, idx + context + 1);
+      while (end < ops.length) {
+        const nextChange = changed.indexOf(true, end);
+        if (nextChange !== -1 && nextChange <= end + context) {
+          end = Math.min(ops.length, nextChange + context + 1);
+        } else {
+          break;
+        }
+      }
+      let oldStart = 1;
+      let newStart = 1;
+      for (let k = 0; k < start; k += 1) {
+        if (ops[k].kind !== "add") oldStart += 1;
+        if (ops[k].kind !== "remove") newStart += 1;
+      }
+      let oldLen = 0;
+      let newLen = 0;
+      for (let k = start; k < end; k += 1) {
+        if (ops[k].kind !== "add") oldLen += 1;
+        if (ops[k].kind !== "remove") newLen += 1;
+      }
+      linesOut.push(`@@ -${artifact.operation === "create" ? 0 : oldStart},${oldLen} +${newStart},${newLen} @@`);
+      for (let k = start; k < end; k += 1) {
+        const prefix = ops[k].kind === "add" ? "+" : ops[k].kind === "remove" ? "-" : " ";
+        linesOut.push(`${prefix}${ops[k].line}`);
+      }
+      idx = end;
+    }
+  }
+
+  let unifiedDiff = linesOut.join("\n");
+  let truncated = false;
+  if (unifiedDiff.length > 65_536) {
+    unifiedDiff = `${unifiedDiff.slice(0, 65_536)}\n... (diff preview truncated)`;
+    truncated = true;
+  }
+
+  return {
+    format: "unified",
+    filePath: artifact.filePath,
+    operation: artifact.operation,
+    addedLines,
+    removedLines,
+    unifiedDiff,
+    truncated
+  };
+}
+
 export function executionArtifactMetadata(artifact: RemediationExecutionArtifact, artifactHash: string): Record<string, unknown> {
   return {
     schemaVersion: artifact.schemaVersion, artifactHash, planHash: artifact.planHash,
@@ -220,7 +348,8 @@ export function executionArtifactMetadata(artifact: RemediationExecutionArtifact
     originalBlobSha: artifact.originalBlobSha, originalContentSha256: artifact.originalContentSha256,
     originalMode: artifact.originalMode, originalFileType: artifact.originalFileType,
     renderedContentSha256: artifact.renderedContentSha256, canonicalPatchHash: artifact.canonicalPatchHash,
-    createdAt: artifact.createdAt
+    createdAt: artifact.createdAt,
+    diffPreview: buildArtifactDiffPreview(artifact)
   };
 }
 

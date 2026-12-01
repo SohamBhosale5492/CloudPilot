@@ -658,7 +658,9 @@ test("inspectLog queries Loki for structured JSON logs and required fields", asy
     totalEntries: 1,
     validJsonEntries: 1,
     observedFields: ["level", "message", "timestamp", "trace_id"],
-    missingFields: []
+    missingFields: [],
+    serviceName: "demo-service",
+    serviceLabel: "service_name"
   });
 
   const missingField = await inspectLog({
@@ -697,3 +699,97 @@ test("inspectLog queries Loki for structured JSON logs and required fields", asy
   assert.equal(malformed.diagnostics[0]?.code, "STATUS_ERROR");
 });
 
+
+test("inspectHealthCheck marks HTTP 404 as complete unhealthy evidence while keeping 503 incomplete", async () => {
+  const requirement: ExpectedHealthCheckRequirement = {
+    id: "order_service_readiness_health",
+    signal: "health",
+    kind: "http",
+    endpoint: "/ready"
+  };
+
+  const notFoundEvidence = await inspectHealthCheck({
+    baseUrl: "http://health.example.com:4002",
+    requirement,
+    fetchImpl: async () => textResponse('{"status":"NOT_CONFIGURED"}', 404)
+  });
+  assert.equal(notFoundEvidence.available, true);
+  assert.equal(notFoundEvidence.complete, true);
+  assert.equal(notFoundEvidence.provenance.target, "http://health.example.com:4002/ready");
+  assert.equal(notFoundEvidence.provenance.adapter, "http-health-probe");
+  assert.equal(notFoundEvidence.data?.statusCode, 404);
+  assert.equal(notFoundEvidence.data?.probeOutcome, "unhealthy");
+  assert.equal(notFoundEvidence.diagnostics[0]?.code, "STATUS_ERROR");
+
+  const unavailableEvidence = await inspectHealthCheck({
+    baseUrl: "http://health.example.com:4002",
+    requirement,
+    fetchImpl: async () => textResponse("Service Unavailable", 503)
+  });
+  assert.equal(unavailableEvidence.available, true);
+  assert.equal(unavailableEvidence.complete, false);
+  assert.equal(unavailableEvidence.data?.statusCode, 503);
+  assert.equal(unavailableEvidence.data?.probeOutcome, "unhealthy");
+  assert.equal(unavailableEvidence.diagnostics[0]?.code, "STATUS_ERROR");
+});
+
+test("inspectLog supports configurable serviceLabel and requirement.serviceName while blocking unsafe labels", async () => {
+  const requirement = {
+    id: "order_service_structured_logs",
+    signal: "log" as const,
+    serviceName: "order-service",
+    fields: ["timestamp", "level", "service", "message", "correlation_id"]
+  };
+  let requestedQuery = "";
+  const evidence = await inspectLog({
+    requirement,
+    backendUrl: "http://127.0.0.1:3100",
+    serviceLabel: "service",
+    allowPrivateIps: true,
+    fetchImpl: (async (input) => {
+      const url = new URL(String(input));
+      requestedQuery = url.searchParams.get("query") ?? "";
+      return new Response(
+        JSON.stringify({
+          status: "success",
+          data: {
+            resultType: "streams",
+            result: [
+              {
+                stream: { service: "order-service", level: "info" },
+                values: [
+                  [
+                    "1700000000000000000",
+                    JSON.stringify({ timestamp: "2026-11-27T15:00:00Z", level: "info", service: "order-service", message: "POST /orders 201" })
+                  ]
+                ]
+              }
+            ]
+          }
+        }),
+        { status: 200 }
+      );
+    }) as typeof fetch
+  });
+
+  assert.equal(requestedQuery, '{service="order-service"}');
+  assert.equal(evidence.available, true);
+  assert.equal(evidence.complete, true);
+  assert.deepEqual(evidence.data, {
+    totalEntries: 1,
+    validJsonEntries: 1,
+    observedFields: ["level", "message", "service", "timestamp"],
+    missingFields: ["correlation_id"],
+    serviceName: "order-service",
+    serviceLabel: "service"
+  });
+
+  const invalidLabel = await inspectLog({
+    requirement,
+    backendUrl: "http://127.0.0.1:3100",
+    serviceLabel: "bad-label!",
+    allowPrivateIps: true
+  });
+  assert.equal(invalidLabel.available, false);
+  assert.equal(invalidLabel.diagnostics[0]?.code, "TARGET_INVALID");
+});

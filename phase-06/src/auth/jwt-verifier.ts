@@ -8,6 +8,10 @@ export interface AuthenticatedIdentity {
   tenantId: string;
   roles: UserRole[];
   email?: string;
+  issuer?: string;
+  authProvider?: "entra" | "github" | "jwt";
+  displayName?: string;
+  identityUserId?: string;
 }
 
 export interface SecurityContext {

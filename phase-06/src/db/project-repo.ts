@@ -10,6 +10,7 @@ export class InvalidCursorError extends Error {
 
 export interface CreateProjectInput {
   name: string;
+  organizationId?: string;
   repositoryUrl?: string;
   expectedModel?: unknown;
   targetConfig?: unknown;
@@ -25,6 +26,8 @@ export interface UpdateProjectInput {
 export interface ListProjectsOptions {
   limit?: number;
   cursor?: string;
+  includeArchived?: boolean;
+  organizationIds?: readonly string[];
 }
 
 export interface PaginatedResult<T> {
@@ -40,11 +43,12 @@ export class ProjectRepository {
     return this.prisma.project.create({
       data: {
         tenantId,
+        ...(input.organizationId !== undefined ? { organizationId: input.organizationId } : {}),
         name: input.name,
         repositoryUrl: input.repositoryUrl ?? null,
         expectedModel: input.expectedModel as Prisma.InputJsonValue ?? Prisma.JsonNull,
         targetConfig: input.targetConfig as Prisma.InputJsonValue ?? Prisma.JsonNull
-      }
+      } as Prisma.ProjectUncheckedCreateInput
     });
   }
 
@@ -58,13 +62,32 @@ export class ProjectRepository {
   }
 
   async findByName(tenantId: string, name: string): Promise<Project | null> {
-    return this.prisma.project.findUnique({
-      where: {
-        tenantId_name: {
+    const supportsOrganizationId = Boolean(
+      Prisma.ProjectScalarFieldEnum && "organizationId" in Prisma.ProjectScalarFieldEnum
+    );
+    if (supportsOrganizationId) {
+      return this.prisma.project.findFirst({
+        where: {
           tenantId,
+          organizationId: null,
           name
-        }
+        } as Prisma.ProjectWhereInput
+      });
+    }
+    return this.prisma.project.findFirst({
+      where: {
+        tenantId,
+        name
       }
+    });
+  }
+
+  async findByNameInOrganization(organizationId: string, name: string): Promise<Project | null> {
+    return this.prisma.project.findFirst({
+      where: {
+        organizationId,
+        name
+      } as Prisma.ProjectWhereInput
     });
   }
 
@@ -72,11 +95,24 @@ export class ProjectRepository {
     const rawLimit = options.limit !== undefined && Number.isFinite(options.limit) ? options.limit : 20;
     const limit = Math.min(Math.max(rawLimit, 1), 100);
 
+    if (options.organizationIds && options.organizationIds.length === 0) {
+      return { items: [], hasMore: false };
+    }
+
+    const supportsArchivedAt = Boolean(
+      Prisma.ProjectScalarFieldEnum && "archivedAt" in Prisma.ProjectScalarFieldEnum
+    );
+    const where = {
+      tenantId,
+      ...(options.organizationIds ? { organizationId: { in: [...options.organizationIds] } } : {}),
+      ...(!options.includeArchived && supportsArchivedAt ? { archivedAt: null } : {})
+    } as Prisma.ProjectWhereInput;
+
     // If a cursor is supplied, verify it exists within this tenant
     // to prevent cross-tenant cursor traversal or invalid cursor crashes.
     if (options.cursor) {
       const cursorRecord = await this.prisma.project.findFirst({
-        where: { id: options.cursor, tenantId }
+        where: { id: options.cursor, ...where }
       });
       if (!cursorRecord) {
         throw new InvalidCursorError(`Invalid cursor: project '${options.cursor}' not found in tenant.`);
@@ -86,7 +122,7 @@ export class ProjectRepository {
     // Deterministic ordering: primary sort by createdAt desc, tie-breaker by id desc.
     // skip: 1 skips the cursor item itself so next page begins with the next record.
     const items = await this.prisma.project.findMany({
-      where: { tenantId },
+      where,
       take: limit + 1,
       skip: options.cursor ? 1 : 0,
       cursor: options.cursor ? { id: options.cursor } : undefined,

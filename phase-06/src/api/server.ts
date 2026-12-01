@@ -1,16 +1,20 @@
 import http from "node:http";
 import { randomUUID } from "node:crypto";
 import { URL } from "node:url";
-import { PrismaClient } from "@prisma/client";
+import { PrismaClient, type Project } from "@prisma/client";
 import { classifyJwtVerificationFailure, isDevelopmentEnvironment, logDevelopmentIssuerMismatch, verifyJwtToken, JwtVerifierConfig, AuthenticatedIdentity } from "../auth/jwt-verifier.js";
-import { hasPermission, Permission } from "../rbac/guard.js";
-import { ProjectRepository, InvalidCursorError } from "../db/project-repo.js";
+import { hasPermission, hasRoutePermission, Permission } from "../rbac/guard.js";
+import { ProjectRepository, InvalidCursorError, type CreateProjectInput } from "../db/project-repo.js";
 import { ScanRepository } from "../db/scan-repo.js";
 import { FindingRepository } from "../db/finding-repo.js";
 import { AuditRepository } from "../db/audit-repo.js";
 import { checkDatabaseConnection } from "../db/client.js";
 import { BoundedScanRunner, ActiveScanConflictError, ScanQueueFullError } from "../jobs/scan-runner.js";
 import { validateProjectCreatePayload, sanitizeErrorDetails } from "./validation.js";
+import {
+  resolveTelemetryNetworkPolicyFromEnv,
+  type TelemetryNetworkPolicy
+} from "../../../phase-01/demo-service/src/telemetry-network-policy.js";
 import type { ExpectedObservabilityModel } from "../../../phase-01/demo-service/src/expected-observability.js";
 
 function parseLimitParam(param: string | null): number | undefined {
@@ -19,14 +23,87 @@ function parseLimitParam(param: string | null): number | undefined {
   return Number.isFinite(parsed) ? parsed : undefined;
 }
 
+export type WorkspacePermission =
+  | "project:read"
+  | "project:create"
+  | "project:update"
+  | "project:delete"
+  | "scan:read"
+  | "scan:create"
+  | "finding:read"
+  | "audit:read"
+  | "remediation:read";
+
+export interface WorkspaceProjectAccess {
+  readonly identityUserId: string;
+  readonly organizationId: string;
+  readonly project: Project;
+}
+
+export interface WorkspaceAuthorizer {
+  listAuthorizedOrganizationIds(
+    identity: AuthenticatedIdentity,
+    permission: WorkspacePermission,
+    requestedOrganizationId?: string
+  ): Promise<{ readonly identityUserId: string; readonly organizationIds: readonly string[] }>;
+
+  authorizeProject(
+    identity: AuthenticatedIdentity,
+    projectId: string,
+    permission: WorkspacePermission
+  ): Promise<WorkspaceProjectAccess>;
+
+  createProjectInOrganization(
+    identity: AuthenticatedIdentity,
+    organizationId: string,
+    input: CreateProjectInput
+  ): Promise<Project>;
+}
+
+export interface PublicRouteContext {
+  req: http.IncomingMessage;
+  res: http.ServerResponse;
+  method: string;
+  pathname: string;
+  url: URL;
+  parseJsonBody(): Promise<unknown>;
+  sendJson(statusCode: number, data: unknown): void;
+  authenticateBearer(req: http.IncomingMessage, requestId: string): Promise<AuthenticatedIdentity | null>;
+}
+
+export interface PublicRouteExtension {
+  handle(context: PublicRouteContext): Promise<boolean>;
+  initialize?(): Promise<void>;
+  shutdown?(): Promise<void>;
+}
+
+export interface SessionAuthenticationResult {
+  status: "authenticated" | "unauthenticated" | "csrf_forbidden" | "none";
+  identity?: AuthenticatedIdentity;
+  error?: string;
+}
+
+export interface SessionAuthenticator {
+  authenticateRequest(
+    req: http.IncomingMessage,
+    method: string
+  ): Promise<SessionAuthenticationResult>;
+}
+
 export interface ServerConfig {
   port?: number;
   host?: string;
   prisma: PrismaClient;
-  jwtConfig: JwtVerifierConfig;
+  jwtConfig?: JwtVerifierConfig;
+  sessionAuthenticator?: SessionAuthenticator;
+  allowedOrigins?: readonly string[];
   scanRunner?: BoundedScanRunner;
   fetchImpl?: typeof fetch;
+  telemetryNetworkPolicy?: TelemetryNetworkPolicy;
+  publicRouteExtensions?: PublicRouteExtension[];
   routeExtensions?: AuthenticatedRouteExtension[];
+  workspaceAuthorizer?: WorkspaceAuthorizer;
+  requireWorkspaceAuthorizer?: boolean;
 }
 
 /** A route extension runs only after the server's standard JWT authentication. */
@@ -54,23 +131,42 @@ export class CloudPilotApiServer {
   private lifecycleStopped = false;
   private lifecycleReady = false;
   private readonly prisma: PrismaClient;
-  private readonly jwtConfig: JwtVerifierConfig;
+  private readonly jwtConfig?: JwtVerifierConfig;
+  private readonly sessionAuthenticator?: SessionAuthenticator;
+  private readonly allowedOrigins: ReadonlySet<string>;
   private readonly projectRepo: ProjectRepository;
   private readonly scanRepo: ScanRepository;
   private readonly findingRepo: FindingRepository;
   private readonly auditRepo: AuditRepository;
   private readonly scanRunner: BoundedScanRunner;
+  private readonly publicRouteExtensions: PublicRouteExtension[];
   private readonly routeExtensions: AuthenticatedRouteExtension[];
+  private readonly workspaceAuthorizer?: WorkspaceAuthorizer;
+  private readonly telemetryNetworkPolicy: TelemetryNetworkPolicy;
 
   constructor(private readonly config: ServerConfig) {
+    if ((config.requireWorkspaceAuthorizer || process.env.NODE_ENV === "production") && !config.workspaceAuthorizer) {
+      throw new Error("WorkspaceAuthorizer is required when running in production or workspace-isolated mode.");
+    }
+    if (!config.jwtConfig && !config.sessionAuthenticator) {
+      throw new Error("At least one authentication provider (JWT verifier or session authenticator) is required.");
+    }
     this.prisma = config.prisma;
     this.jwtConfig = config.jwtConfig;
+    this.sessionAuthenticator = config.sessionAuthenticator;
+    this.allowedOrigins = new Set((config.allowedOrigins ?? []).map((origin) => origin.trim()).filter(Boolean));
     this.projectRepo = new ProjectRepository(this.prisma);
     this.scanRepo = new ScanRepository(this.prisma);
     this.findingRepo = new FindingRepository(this.prisma);
     this.auditRepo = new AuditRepository(this.prisma);
-    this.scanRunner = config.scanRunner ?? new BoundedScanRunner(this.prisma, { fetchImpl: config.fetchImpl });
+    this.telemetryNetworkPolicy = config.telemetryNetworkPolicy ?? resolveTelemetryNetworkPolicyFromEnv();
+    this.scanRunner = config.scanRunner ?? new BoundedScanRunner(this.prisma, {
+      fetchImpl: config.fetchImpl,
+      telemetryNetworkPolicy: this.telemetryNetworkPolicy
+    });
+    this.publicRouteExtensions = config.publicRouteExtensions ?? [];
     this.routeExtensions = config.routeExtensions ?? [];
+    this.workspaceAuthorizer = config.workspaceAuthorizer;
   }
 
   start(port = this.config.port ?? 0, host = this.config.host ?? "127.0.0.1"): Promise<number> {
@@ -83,6 +179,9 @@ export class CloudPilotApiServer {
   private async startInternal(port: number, host: string): Promise<number> {
     try {
       await this.scanRunner.initialize();
+      for (const extension of this.publicRouteExtensions) {
+        await extension.initialize?.();
+      }
       for (const extension of this.routeExtensions) {
         await extension.initialize?.();
       }
@@ -167,6 +266,13 @@ export class CloudPilotApiServer {
         firstError ??= error;
       }
     }
+    for (const extension of [...this.publicRouteExtensions].reverse()) {
+      try {
+        await extension.shutdown?.();
+      } catch (error) {
+        firstError ??= error;
+      }
+    }
     try {
       await this.scanRunner.shutdown();
     } catch (error) {
@@ -214,10 +320,28 @@ export class CloudPilotApiServer {
     });
   }
 
-  private async authenticate(req: http.IncomingMessage, requestId: string): Promise<AuthenticatedIdentity | null> {
+  private applyCorsHeaders(req: http.IncomingMessage, res: http.ServerResponse): boolean {
+    const origin = typeof req.headers.origin === "string" ? req.headers.origin.trim() : undefined;
+    if (!origin) return true;
+    res.setHeader("Vary", "Origin");
+    if (this.allowedOrigins.size === 0 || !this.allowedOrigins.has(origin)) {
+      return false;
+    }
+    res.setHeader("Access-Control-Allow-Origin", origin);
+    res.setHeader("Access-Control-Allow-Credentials", "true");
+    res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
+    res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, X-CloudPilot-CSRF, Idempotency-Key");
+    return true;
+  }
+
+  private async authenticateBearer(req: http.IncomingMessage, requestId: string): Promise<AuthenticatedIdentity | null> {
     const authHeader = req.headers["authorization"];
     if (!authHeader || !authHeader.startsWith("Bearer ")) {
       console.warn(JSON.stringify({ category: "malformed_token", requestId }));
+      return null;
+    }
+    if (!this.jwtConfig) {
+      console.warn(JSON.stringify({ category: "other_verification_failure", requestId }));
       return null;
     }
 
@@ -233,7 +357,42 @@ export class CloudPilotApiServer {
       return null;
     }
 
-    return result.securityContext.identity;
+    return {
+      ...result.securityContext.identity,
+      issuer: this.jwtConfig.expectedIssuer,
+      authProvider: this.jwtConfig.claimsAdapter ? "entra" : "jwt"
+    };
+  }
+
+  private async authenticateRequest(
+    req: http.IncomingMessage,
+    method: string,
+    requestId: string
+  ): Promise<{ identity?: AuthenticatedIdentity; statusCode?: number; error?: string }> {
+    const authHeader = req.headers["authorization"];
+    if (authHeader !== undefined) {
+      const bearerIdentity = await this.authenticateBearer(req, requestId);
+      if (!bearerIdentity) {
+        return { statusCode: 401, error: "Unauthorized: Missing, invalid, or expired authentication token." };
+      }
+      return { identity: bearerIdentity };
+    }
+
+    if (this.sessionAuthenticator) {
+      const sessionResult = await this.sessionAuthenticator.authenticateRequest(req, method);
+      if (sessionResult.status === "authenticated" && sessionResult.identity) {
+        return { identity: sessionResult.identity };
+      }
+      if (sessionResult.status === "csrf_forbidden") {
+        return { statusCode: 403, error: sessionResult.error ?? "Forbidden: CSRF validation failed." };
+      }
+      if (sessionResult.status === "unauthenticated") {
+        return { statusCode: 401, error: sessionResult.error ?? "Unauthorized: Invalid or expired session." };
+      }
+    }
+
+    console.warn(JSON.stringify({ category: "malformed_token", requestId }));
+    return { statusCode: 401, error: "Unauthorized: Missing, invalid, or expired authentication token." };
   }
 
   private async handleRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
@@ -261,7 +420,15 @@ export class CloudPilotApiServer {
       return;
     }
 
-    // 2. Authentication for all /api/v1 routes
+    // 2. CORS preflight & origin checks for /api/v1 routes
+    const originAllowed = this.applyCorsHeaders(req, res);
+    if (method === "OPTIONS" && pathname.startsWith("/api/v1")) {
+      res.statusCode = originAllowed ? 204 : 403;
+      res.end();
+      return;
+    }
+
+    // 3. Explicit public authentication / discovery endpoints (/api/v1/auth/*)
     if (!pathname.startsWith("/api/v1")) {
       this.sendJson(res, 404, { error: "Route not found." });
       return;
@@ -269,11 +436,30 @@ export class CloudPilotApiServer {
 
     const requestId = randomUUID();
     res.setHeader("X-Request-ID", requestId);
-    const identity = await this.authenticate(req, requestId);
-    if (!identity) {
-      this.sendJson(res, 401, { error: "Unauthorized: Missing, invalid, or expired authentication token." });
+
+    for (const extension of this.publicRouteExtensions) {
+      const handled = await extension.handle({
+        req,
+        res,
+        method,
+        pathname,
+        url: parsedUrl,
+        parseJsonBody: () => this.parseJsonBody(req),
+        sendJson: (statusCode, data) => this.sendJson(res, statusCode, data),
+        authenticateBearer: (incomingReq, reqId) => this.authenticateBearer(incomingReq, reqId)
+      });
+      if (handled) return;
+    }
+
+    // 4. Authentication for all protected /api/v1 routes
+    const authResult = await this.authenticateRequest(req, method, requestId);
+    if (!authResult.identity) {
+      this.sendJson(res, authResult.statusCode ?? 401, {
+        error: authResult.error ?? "Unauthorized: Missing, invalid, or expired authentication token."
+      });
       return;
     }
+    const identity = authResult.identity;
 
     const tenantId = identity.tenantId;
 
@@ -295,21 +481,49 @@ export class CloudPilotApiServer {
     // 3. Route Dispatch
     // ─── GET /api/v1/projects ───
     if (method === "GET" && pathname === "/api/v1/projects") {
-      if (!hasPermission(identity, "project:read")) {
+      if (!hasRoutePermission(identity, "project:read", Boolean(this.workspaceAuthorizer))) {
         this.sendJson(res, 403, { error: "Forbidden: insufficient permissions." });
         return;
       }
 
+      const rawIncludeArchived = parsedUrl.searchParams.get("includeArchived");
+      if (rawIncludeArchived !== null && rawIncludeArchived !== "true" && rawIncludeArchived !== "false") {
+        this.sendJson(res, 400, { error: "Invalid includeArchived query parameter." });
+        return;
+      }
+      const requestedOrganizationId = parsedUrl.searchParams.get("organizationId") ?? undefined;
       const limit = parseLimitParam(parsedUrl.searchParams.get("limit"));
       const cursor = parsedUrl.searchParams.get("cursor") ?? undefined;
-      const result = await this.projectRepo.list(tenantId, { limit, cursor });
+
+      if (this.workspaceAuthorizer) {
+        const access = await this.workspaceAuthorizer.listAuthorizedOrganizationIds(
+          identity,
+          "project:read",
+          requestedOrganizationId
+        );
+        const result = await this.projectRepo.list(tenantId, {
+          limit,
+          cursor,
+          organizationIds: access.organizationIds,
+          ...(rawIncludeArchived === "true" ? { includeArchived: true } : {})
+        });
+        this.sendJson(res, 200, result);
+        return;
+      }
+
+      const result = await this.projectRepo.list(tenantId, {
+        limit,
+        cursor,
+        ...(rawIncludeArchived === "true" ? { includeArchived: true } : {})
+      });
       this.sendJson(res, 200, result);
       return;
     }
 
-    // ─── POST /api/v1/projects ───
-    if (method === "POST" && pathname === "/api/v1/projects") {
-      if (!hasPermission(identity, "project:create")) {
+    // ─── POST /api/v1/projects and POST /api/v1/organizations/:orgId/projects ───
+    const orgProjectMatch = pathname.match(/^\/api\/v1\/organizations\/([^/]+)\/projects$/);
+    if (method === "POST" && (pathname === "/api/v1/projects" || orgProjectMatch !== null)) {
+      if (!hasRoutePermission(identity, "project:create", Boolean(this.workspaceAuthorizer))) {
         this.sendJson(res, 403, { error: "Forbidden: insufficient permissions." });
         return;
       }
@@ -322,13 +536,39 @@ export class CloudPilotApiServer {
         return;
       }
 
-      const val = validateProjectCreatePayload(body);
+      const pathOrgId = orgProjectMatch ? decodeURIComponent(orgProjectMatch[1]) : undefined;
+      if (orgProjectMatch && (!pathOrgId || pathOrgId.includes("/"))) {
+        this.sendJson(res, 400, { error: "Invalid organization ID." });
+        return;
+      }
+
+      const val = validateProjectCreatePayload(body, this.telemetryNetworkPolicy);
       if (!val.valid || !val.data) {
         this.sendJson(res, 400, { error: val.error });
         return;
       }
 
-      // Check name uniqueness per tenant
+      if (this.workspaceAuthorizer) {
+        if (pathOrgId && val.data.organizationId && pathOrgId !== val.data.organizationId) {
+          this.sendJson(res, 400, { error: "Request organizationId does not match the path organization ID." });
+          return;
+        }
+        const targetOrgId = pathOrgId ?? val.data.organizationId;
+        if (!targetOrgId) {
+          this.sendJson(res, 400, { error: "Field 'organizationId' is required to create an organization-scoped project." });
+          return;
+        }
+        const project = await this.workspaceAuthorizer.createProjectInOrganization(identity, targetOrgId, {
+          name: val.data.name,
+          repositoryUrl: val.data.repositoryUrl,
+          expectedModel: val.data.expectedModel,
+          targetConfig: val.data.targetConfig
+        });
+        this.sendJson(res, 201, { project });
+        return;
+      }
+
+      // Standalone Phase 06 compatibility mode (no Phase 08 organization authorizer mounted)
       const existing = await this.projectRepo.findByName(tenantId, val.data.name);
       if (existing) {
         this.sendJson(res, 409, { error: `Project named '${val.data.name}' already exists in tenant.` });
@@ -352,13 +592,25 @@ export class CloudPilotApiServer {
 
     // ─── Audit Events: GET /api/v1/audit-events ───
     if (method === "GET" && pathname === "/api/v1/audit-events") {
-      if (!hasPermission(identity, "audit:read")) {
+      if (!hasRoutePermission(identity, "audit:read", Boolean(this.workspaceAuthorizer))) {
         this.sendJson(res, 403, { error: "Forbidden: insufficient permissions." });
         return;
       }
 
       const limit = parseLimitParam(parsedUrl.searchParams.get("limit"));
       const cursor = parsedUrl.searchParams.get("cursor") ?? undefined;
+      if (this.workspaceAuthorizer) {
+        const requestedOrganizationId = parsedUrl.searchParams.get("organizationId") ?? undefined;
+        const access = await this.workspaceAuthorizer.listAuthorizedOrganizationIds(
+          identity,
+          "audit:read",
+          requestedOrganizationId
+        );
+        const result = await this.auditRepo.listForOrganizations(tenantId, access.organizationIds, { limit, cursor });
+        this.sendJson(res, 200, result);
+        return;
+      }
+
       const result = await this.auditRepo.list(tenantId, { limit, cursor });
       this.sendJson(res, 200, result);
       return;
@@ -374,17 +626,37 @@ export class CloudPilotApiServer {
     const projectId = projectRouteMatch[1];
     const subPath = projectRouteMatch[2]; // e.g. "", "/scans", "/scans/123", "/scans/123/findings"
 
-    // Verify tenant ownership of the project
-    const project = await this.projectRepo.findById(tenantId, projectId);
-    if (!project) {
-      // Return 404 for cross-tenant isolation and non-existent records
-      this.sendJson(res, 404, { error: "Project not found." });
-      return;
+    // Resolve project + workspace authorization
+    let project: Project | null;
+    let projectOrganizationId: string | null = null;
+    let actorIdentityUserId: string | null = null;
+    if (this.workspaceAuthorizer) {
+      const requiredPerm: WorkspacePermission =
+        method === "DELETE" && subPath === "" ? "project:delete" :
+        method === "POST" && subPath === "/scans" ? "scan:create" :
+        subPath.endsWith("/findings") ? "finding:read" :
+        subPath.startsWith("/scans") ? "scan:read" : "project:read";
+      if (!hasRoutePermission(identity, requiredPerm, Boolean(this.workspaceAuthorizer))) {
+        this.sendJson(res, 403, { error: "Forbidden: insufficient permissions." });
+        return;
+      }
+      const access = await this.workspaceAuthorizer.authorizeProject(identity, projectId, requiredPerm);
+      project = access.project;
+      projectOrganizationId = access.organizationId;
+      actorIdentityUserId = access.identityUserId;
+    } else {
+      project = await this.projectRepo.findById(tenantId, projectId);
+      if (!project) {
+        // Return 404 for cross-tenant isolation and non-existent records
+        this.sendJson(res, 404, { error: "Project not found." });
+        return;
+      }
+      projectOrganizationId = (project as { organizationId?: string | null }).organizationId ?? null;
     }
 
     // ─── GET /api/v1/projects/:id ───
     if (method === "GET" && subPath === "") {
-      if (!hasPermission(identity, "project:read")) {
+      if (!hasRoutePermission(identity, "project:read", Boolean(this.workspaceAuthorizer))) {
         this.sendJson(res, 403, { error: "Forbidden: insufficient permissions." });
         return;
       }
@@ -394,7 +666,7 @@ export class CloudPilotApiServer {
 
     // ─── DELETE /api/v1/projects/:id ───
     if (method === "DELETE" && subPath === "") {
-      if (!hasPermission(identity, "project:delete")) {
+      if (!hasRoutePermission(identity, "project:delete", Boolean(this.workspaceAuthorizer))) {
         this.sendJson(res, 403, { error: "Forbidden: insufficient permissions." });
         return;
       }
@@ -402,6 +674,7 @@ export class CloudPilotApiServer {
       await this.auditRepo.record({
         tenantId,
         actorId: identity.userId,
+        ...(actorIdentityUserId ? { actorIdentityUserId } : {}),
         action: "PROJECT_DELETED",
         resourceType: "project",
         resourceId: projectId,
@@ -413,15 +686,12 @@ export class CloudPilotApiServer {
 
     // ─── POST /api/v1/projects/:id/scans ───
     if (method === "POST" && subPath === "/scans") {
-      if (!hasPermission(identity, "scan:create")) {
+      if (!hasRoutePermission(identity, "scan:create", Boolean(this.workspaceAuthorizer))) {
         this.sendJson(res, 403, { error: "Forbidden: insufficient permissions." });
         return;
       }
-
-      // Check active scan conflict
-      const active = await this.scanRepo.findActiveScanForProject(tenantId, projectId);
-      if (active) {
-        this.sendJson(res, 409, { error: `An active scan (${active.id}) is already pending or running for this project.` });
+      if ((project as { archivedAt?: Date | null }).archivedAt) {
+        this.sendJson(res, 409, { error: "Project is archived. Restore it before starting a scan." });
         return;
       }
 
@@ -432,10 +702,26 @@ export class CloudPilotApiServer {
         // empty body is allowed
       }
 
+      const candidateModel = (body.modelOverride ?? project.expectedModel) as { requirements?: unknown } | null | undefined;
+      if (!candidateModel || !Array.isArray(candidateModel.requirements) || candidateModel.requirements.length === 0) {
+        this.sendJson(res, 400, {
+          error: "Scan cannot start because this project has no configured expected observability requirements yet."
+        });
+        return;
+      }
+
+      // Check active scan conflict
+      const active = await this.scanRepo.findActiveScanForProject(tenantId, projectId);
+      if (active) {
+        this.sendJson(res, 409, { error: `An active scan (${active.id}) is already pending or running for this project.` });
+        return;
+      }
+
       let scan: import("@prisma/client").Scan;
       try {
         scan = await this.scanRepo.create({
           tenantId,
+          ...(projectOrganizationId ? { organizationId: projectOrganizationId } : {}),
           projectId,
           triggeredById: identity.userId,
           modelOverride: body.modelOverride
@@ -450,6 +736,8 @@ export class CloudPilotApiServer {
 
       await this.auditRepo.record({
         tenantId,
+        ...(projectOrganizationId ? { organizationId: projectOrganizationId } : {}),
+        ...(actorIdentityUserId ? { actorIdentityUserId } : {}),
         actorId: identity.userId,
         action: "SCAN_TRIGGERED",
         resourceType: "scan",
@@ -495,7 +783,7 @@ export class CloudPilotApiServer {
 
     // ─── GET /api/v1/projects/:id/scans ───
     if (method === "GET" && subPath === "/scans") {
-      if (!hasPermission(identity, "scan:read")) {
+      if (!hasRoutePermission(identity, "scan:read", Boolean(this.workspaceAuthorizer))) {
         this.sendJson(res, 403, { error: "Forbidden: insufficient permissions." });
         return;
       }
@@ -525,7 +813,7 @@ export class CloudPilotApiServer {
 
     // ─── GET /api/v1/projects/:id/scans/:scanId ───
     if (method === "GET" && scanSubPath === "") {
-      if (!hasPermission(identity, "scan:read")) {
+      if (!hasRoutePermission(identity, "scan:read", Boolean(this.workspaceAuthorizer))) {
         this.sendJson(res, 403, { error: "Forbidden: insufficient permissions." });
         return;
       }
@@ -535,7 +823,7 @@ export class CloudPilotApiServer {
 
     // ─── GET /api/v1/projects/:id/scans/:scanId/findings ───
     if (method === "GET" && scanSubPath === "/findings") {
-      if (!hasPermission(identity, "finding:read")) {
+      if (!hasRoutePermission(identity, "finding:read", Boolean(this.workspaceAuthorizer))) {
         this.sendJson(res, 403, { error: "Forbidden: insufficient permissions." });
         return;
       }

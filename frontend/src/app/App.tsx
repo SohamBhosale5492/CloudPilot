@@ -17,10 +17,10 @@ const RemediationsPage = lazy(() => import("../pages/RemediationsPage").then((mo
 const ScansPage = lazy(() => import("../pages/ScansPage").then((module) => ({ default: module.ScansPage })));
 
 function RequirePermission({ permission, children }: { permission: Permission; children: ReactNode }) {
-  const { account, roles, loading } = useAuth();
+  const { account, roles, capabilities, loading } = useAuth();
   if (loading) return <Loading label="Checking session" />;
   if (!account) return <Navigate to="/login" replace />;
-  if (!hasPermission(roles, permission)) return <main className="page-container"><div className="alert alert-warning" role="alert">Your CloudPilot role does not grant <code>{permission}</code>.</div></main>;
+  if (!hasPermission(roles, permission, capabilities)) return <main className="page-container"><div className="alert alert-warning" role="alert">Your CloudPilot role does not grant <code>{permission}</code>.</div></main>;
   return children;
 }
 

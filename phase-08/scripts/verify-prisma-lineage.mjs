@@ -25,7 +25,12 @@ const expectedMigrations = [
   "20261108120000_remote_mutation_rejected",
   "20261109120000_remediation_execution_retry",
   "20261110120000_allow_mutation_rejection_resource_type",
-  "20261111120000_runtime_lock_helpers"
+  "20261111120000_runtime_lock_helpers",
+  "20261112120000_scan_origin_provenance",
+  "20261128150000_resource_lifecycle_archival",
+  "20261129180000_organization_scoped_project_names",
+  "20261201100000_phase_c_github_auth_sessions",
+  "20261201150000_phase_d_github_onboarding"
 ];
 const canonicalSchemaPath = path.join(root, "phase-08", "prisma", "schema.prisma");
 const canonicalMigrationPath = path.join(root, "phase-08", "prisma", "migrations");
@@ -128,7 +133,7 @@ async function readJson(relativePath) {
 }
 
 const schema = await readFile(canonicalSchemaPath, "utf8");
-for (const model of ["Tenant", "User", "Project", "Scan", "Finding", "AuditEvent", "Remediation", "IdentityUser", "ExternalIdentity", "Organization", "OrganizationMember", "OrganizationAuditEvent", "ProjectOrganizationAdoption", "OrganizationGitHubInstallation", "ProjectGitHubRepository", "GitHubConnectIntent", "GitHubWebhookDelivery", "RemediationExecution", "RemediationExecutionEvent"]) {
+for (const model of ["Tenant", "User", "Project", "Scan", "Finding", "AuditEvent", "Remediation", "IdentityUser", "ExternalIdentity", "Organization", "OrganizationMember", "OrganizationAuditEvent", "ProjectOrganizationAdoption", "OrganizationGitHubInstallation", "ProjectGitHubRepository", "GitHubConnectIntent", "GitHubWebhookDelivery", "RemediationExecution", "RemediationExecutionEvent", "OAuthAuthState", "AuthSession"]) {
   assert.match(schema, new RegExp(`\\bmodel\\s+${model}\\s*\\{`), `canonical schema is missing model ${model}`);
 }
 for (const field of ["workerId", "leaseToken", "claimedAt", "heartbeatAt", "leaseExpiresAt", "nextAttemptAt"]) {
@@ -136,9 +141,35 @@ for (const field of ["workerId", "leaseToken", "claimedAt", "heartbeatAt", "leas
 }
 assert.match(schema, /model\s+Scan\s*\{[\s\S]*?leaseToken\s+String\?(?=[^\n]*@db\.Uuid)(?=[^\n]*@map\("lease_token"\))/,
   "canonical Scan model must include its nullable UUID lease token");
+assert.match(schema, /^\s*recordOrigin\s+String\?\s+@map\("record_origin"\)$/m,
+  "Scan must expose nullable origin so historical rows remain unclassified");
+assert.match(schema, /^\s*sourceScanId\s+String\?\s+@map\("source_scan_id"\)\s+@db\.Uuid$/m,
+  "Scan must retain the source scan ID for organization-scoped adoption copies");
 assert.match(schema, /@@index\(\[tenantId, projectId, createdAt\(sort: Desc\)\], map: "idx_remediations_tenant_project"\)/);
 assert.match(schema, /@@index\(\[tenantId, scanId\], map: "idx_remediations_tenant_scan"\)/);
 const remediationModel = schema.match(/model\s+Remediation\s*\{([\s\S]*?)\n\}/)?.[1] ?? "";
+const orgProjectNamesMigration = await readFile(path.join(canonicalMigrationPath, "20261129180000_organization_scoped_project_names", "migration.sql"), "utf8");
+assertPartialUniqueIndex(orgProjectNamesMigration, {
+  name: "uq_projects_org_name",
+  table: "projects",
+  columns: ["organization_id", "name"],
+  predicate: `"organization_id" IS NOT NULL`
+});
+assertPartialUniqueIndex(orgProjectNamesMigration, {
+  name: "uq_projects_legacy_tenant_name",
+  table: "projects",
+  columns: ["tenant_id", "name"],
+  predicate: `"organization_id" IS NULL`
+});
+assertIndexDefinition(orgProjectNamesMigration, {
+  name: "idx_projects_org_archived_created",
+  table: "projects",
+  unique: false,
+  columns: ["organization_id", "archived_at", "created_at"],
+  order: ["ASC", "ASC", "DESC"]
+});
+assert.doesNotMatch(orgProjectNamesMigration, /\b(DROP\s+TABLE|DROP\s+COLUMN|TRUNCATE|DELETE FROM)\b/i,
+  "project-name scope migration must preserve all existing rows and columns");
 for (const field of ["requestedByIdentityUserId", "repositoryBindingId", "githubRepositoryId", "planHash", "planSnapshot", "executionArtifact", "executionArtifactHash", "approvedArtifactHash", "approvalState", "approvedByIdentityUserId", "rejectedByIdentityUserId", "invalidatedAt"]) {
   assert.match(remediationModel, new RegExp(`^\\s*${field}\\s+`, "m"), `canonical Remediation model is missing ${field}`);
 }
@@ -289,6 +320,23 @@ const mutationResourceTypeMigration = await readFile(path.join(canonicalMigratio
   "20261110120000_allow_mutation_rejection_resource_type", "migration.sql"), "utf8");
 const runtimeLockHelpersMigration = await readFile(path.join(canonicalMigrationPath,
   "20261111120000_runtime_lock_helpers", "migration.sql"), "utf8");
+const scanOriginProvenanceMigration = await readFile(path.join(canonicalMigrationPath,
+  "20261112120000_scan_origin_provenance", "migration.sql"), "utf8");
+assert.match(scanOriginProvenanceMigration, /ADD COLUMN "record_origin" TEXT/i);
+assert.match(scanOriginProvenanceMigration, /ADD COLUMN "source_scan_id" UUID/i);
+assertCheck(normalizeSql(scanOriginProvenanceMigration), "ck_scans_record_origin", `(
+  ("record_origin" IS NULL AND "source_scan_id" IS NULL) OR
+  ("record_origin" = 'execution' AND "source_scan_id" IS NULL) OR
+  ("record_origin" = 'organization_adoption' AND "source_scan_id" IS NOT NULL)
+) IS TRUE`);
+assert.doesNotMatch(scanOriginProvenanceMigration, /\b(DROP\s+(?:TABLE|COLUMN)|TRUNCATE|DELETE\s+FROM|UPDATE\s+"?scans"?)\b/i,
+  "scan provenance migration must preserve all historical rows without guessing their origin");
+const resourceLifecycleArchivalMigration = await readFile(path.join(canonicalMigrationPath,
+  "20261128150000_resource_lifecycle_archival", "migration.sql"), "utf8");
+assert.match(resourceLifecycleArchivalMigration, /ALTER TABLE "projects"\s+ADD COLUMN "archived_at" TIMESTAMP\(3\);/i);
+assert.match(resourceLifecycleArchivalMigration, /ALTER TABLE "remediations"\s+ADD COLUMN "archived_at" TIMESTAMP\(3\);/i);
+assert.doesNotMatch(resourceLifecycleArchivalMigration, /\b(DROP\s+(?:TABLE|COLUMN)|TRUNCATE|DELETE\s+FROM|UPDATE\s+"?(?:projects|remediations)"?)\b/i,
+  "resource lifecycle archival migration must be additive and preserve historical records");
 const executionPersistenceSource = await readFile(path.join(root, "phase-08", "src", "remediation", "remediation-execution-persistence.ts"), "utf8");
 const runtimeGrantScript = await readFile(path.join(root, "phase-08", "scripts", "grant-runtime-role.sql"), "utf8");
 const trustedClaimContextSource = await readFile(path.join(root, "phase-08", "src", "remediation", "trusted-claim-execution-context.ts"), "utf8");
@@ -581,7 +629,7 @@ const generatedSchemaText = await readFile(generatedSchema, "utf8");
 assert.match(generatedSchemaText, /model\s+Remediation\s*\{/);
 assert.match(generatedSchemaText, /leaseToken\s+String\?/);
 assert.match(generatedSchemaText, /model\s+Scan\s*\{[\s\S]*?leaseToken\s+String\?[^\n]*@db\.Uuid/);
-for (const model of ["IdentityUser", "ExternalIdentity", "Organization", "OrganizationMember", "OrganizationAuditEvent", "ProjectOrganizationAdoption", "OrganizationGitHubInstallation", "ProjectGitHubRepository", "GitHubConnectIntent", "GitHubWebhookDelivery", "RemediationExecution", "RemediationExecutionEvent"]) {
+for (const model of ["IdentityUser", "ExternalIdentity", "Organization", "OrganizationMember", "OrganizationAuditEvent", "ProjectOrganizationAdoption", "OrganizationGitHubInstallation", "ProjectGitHubRepository", "GitHubConnectIntent", "GitHubWebhookDelivery", "RemediationExecution", "RemediationExecutionEvent", "OAuthAuthState", "AuthSession"]) {
   assert.ok(new RegExp(`model\\s+${model}\\s*\\{`).test(generatedSchemaText), `generated client schema is missing ${model}`);
 }
 assert.match(generatedSchemaText, /map: "idx_remediations_tenant_project"/);
@@ -592,5 +640,13 @@ for (const model of ["Project", "Scan", "Finding", "Remediation", "AuditEvent"])
   const body = generatedSchemaText.match(new RegExp(`model\\s+${model}\\s*\\{([\\s\\S]*?)\\n\\}`))?.[1] ?? "";
   assert.match(body, /^\s*organizationId\s+String\?\s/m, `generated ${model} lacks nullable organization ownership`);
 }
+const phaseDMigration = await readFile(path.join(canonicalMigrationPath, "20261201150000_phase_d_github_onboarding", "migration.sql"), "utf8");
+assert.match(phaseDMigration, /ADD COLUMN "status" VARCHAR\(32\) NOT NULL DEFAULT 'pending'/);
+assert.match(phaseDMigration, /ADD COLUMN "selected_branch" VARCHAR\(255\)/);
+assert.match(phaseDMigration, /ADD COLUMN "default_branch" VARCHAR\(255\)/);
+assert.doesNotMatch(phaseDMigration, /\b(DROP\s+(?:TABLE|COLUMN)|TRUNCATE|DELETE\s+FROM)\b/i,
+  "Phase D onboarding migration must be additive and preserve historical records");
+assert.match(generatedSchemaText, /selectedBranch\s+String\?\s+@map\("selected_branch"\)/);
+assert.match(generatedSchemaText, /defaultBranch\s+String\?\s+@map\("default_branch"\)/);
 
 console.log("Prisma lineage verified: canonical Phase 08 schema, migration order, duplicated SQL, pinned versions, and composed runtime client.");

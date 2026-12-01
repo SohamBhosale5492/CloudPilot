@@ -414,8 +414,9 @@ test("explicit host opt-in starts the artifact worker only after database and AP
     null, null, null, null, null, worker as never
   );
 
-  assert.equal(await host.start(), 3210);
-  assert.deepEqual(calls, ["database.connect", "database.verify", "github.credentials.validate", "api.start", "worker.start:true"]);
+  await assert.rejects(host.start(), /dedicated worker entry point/);
+  assert.equal(await host.startWorkerOnly(), 0);
+  assert.deepEqual(calls, ["database.connect", "database.verify", "github.credentials.validate", "worker.start:true"]);
   await host.stop();
   assert.deepEqual(calls.slice(-3), ["worker.stop", "api.stop", "database.disconnect"]);
 });
@@ -433,14 +434,17 @@ test("Phase 4: database schema verification checks execution aggregate and event
   await host.stop();
 });
 
-test("Phase 4: all 10 intended Phase 08 route extensions are mounted exactly once and legacy write endpoints remain disabled", async () => {
+test("Phase 4: all intended Phase 08 route extensions are mounted exactly once and legacy write endpoints remain disabled", async () => {
   const base = { DATABASE_URL: "postgresql://user:pass@localhost:55432/cloudpilot_phase08_test", NODE_ENV: "development" };
   const host = createCloudPilotHostFromEnvironment(jwtConfig, base);
-  const apiServer = (host as unknown as { api: { routeExtensions?: AuthenticatedRouteExtension[] } }).api;
-  const extensions = (apiServer as unknown as { routeExtensions?: AuthenticatedRouteExtension[] }).routeExtensions ?? [];
+  const apiServer = (host as unknown as {
+    api: { routeExtensions?: AuthenticatedRouteExtension[]; publicRouteExtensions?: Array<{ constructor: { name: string } }> };
+  }).api;
+  const extensions = apiServer.routeExtensions ?? [];
+  const publicExtensions = apiServer.publicRouteExtensions ?? [];
 
   assert.ok(Array.isArray(extensions), "route extensions must be an array");
-  assert.equal(extensions.length, 10, "exactly 10 Phase 08 route extensions must be mounted");
+  assert.equal(extensions.length, 13, "exactly 13 Phase 08 route extensions must be mounted");
 
   const classNames = extensions.map(e => e.constructor.name);
   assert.ok(classNames.includes("IdentityOrganizationApiRoutes"), "IdentityOrganizationApiRoutes mounted");
@@ -449,13 +453,18 @@ test("Phase 4: all 10 intended Phase 08 route extensions are mounted exactly onc
   assert.ok(classNames.includes("GitHubInstallationCallbackApiRoutes"), "GitHubInstallationCallbackApiRoutes mounted");
   assert.ok(classNames.includes("GitHubInstallationRepositoriesApi"), "GitHubInstallationRepositoriesApi mounted");
   assert.ok(classNames.includes("ProjectGitHubBindingApi"), "ProjectGitHubBindingApi mounted");
+  assert.ok(classNames.includes("WorkspaceGitHubImportApi"), "WorkspaceGitHubImportApi mounted");
+  assert.ok(classNames.includes("ResourceLifecycleApiRoutes"), "ResourceLifecycleApiRoutes mounted");
   assert.ok(classNames.includes("ArchitectureApiRoutes"), "ArchitectureApiRoutes mounted");
   assert.ok(classNames.includes("GitHubRepositoryApiRoutes"), "GitHubRepositoryApiRoutes mounted");
   assert.ok(classNames.includes("RemediationProposalApiRoutes"), "RemediationProposalApiRoutes mounted");
   assert.ok(classNames.includes("RemediationReconciliationApiRoutes"), "RemediationReconciliationApiRoutes mounted");
+  assert.ok(classNames.includes("WorkerStatusApiRoutes"), "WorkerStatusApiRoutes mounted");
 
   const uniqueClassNames = new Set(classNames);
-  assert.equal(uniqueClassNames.size, 10, "every route extension class must be mounted exactly once");
+  assert.equal(uniqueClassNames.size, 13, "every route extension class must be mounted exactly once");
+  assert.ok(publicExtensions.some((e) => e.constructor.name === "PublicAuthApiRoutes"), "PublicAuthApiRoutes mounted");
+  assert.ok(publicExtensions.some((e) => e.constructor.name === "GitHubWebhookApiRoutes"), "GitHubWebhookApiRoutes mounted");
 
   // Legacy RemediationApiRoutes must NOT be mounted when worker is disabled
   assert.equal(classNames.includes("RemediationApiRoutes"), false, "legacy RemediationApiRoutes must not be mounted when worker is disabled");
@@ -615,4 +624,23 @@ test("Phase 5.2: host startup failure cleanup handles database disconnection fai
   assert.equal(calls.dbDisconnect, 1, "disconnect must be attempted exactly once");
   assert.equal(calls.apiStart, 1);
   assert.equal(calls.apiStop, 1);
+});
+
+test("workspace authorization fails closed in production or when requireWorkspaceAuthorizer is set", () => {
+  assert.throws(
+    () => new CloudPilotApiServer({ prisma: {} as never, jwtConfig, requireWorkspaceAuthorizer: true }),
+    /WorkspaceAuthorizer is required/
+  );
+
+  const prevNodeEnv = process.env.NODE_ENV;
+  process.env.NODE_ENV = "production";
+  try {
+    assert.throws(
+      () => new CloudPilotApiServer({ prisma: {} as never, jwtConfig }),
+      /WorkspaceAuthorizer is required/
+    );
+  } finally {
+    if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = prevNodeEnv;
+  }
 });

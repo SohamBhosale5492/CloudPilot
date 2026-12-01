@@ -237,6 +237,11 @@ function evaluateMetricGap(
   const base = findingBase(metricGapRule, req.id, "metric", evidence.provenance);
   const expected = metricExpectedDescription(req);
 
+  const policyDiagnostic = findNetworkPolicyBlockDiagnostic(evidence);
+  if (!evidence.available && policyDiagnostic) {
+    return buildPolicyBlockedFinding(base, expected, policyDiagnostic.message);
+  }
+
   // Require explicit config — never silently fill in defaults
   const metricConfig = config.metricConfigs?.[req.id];
   if (metricConfig === undefined) {
@@ -282,7 +287,10 @@ function evaluateMetricGap(
     collectedAt: evidence.collectedAt,
     available: evidence.available,
     complete: evidence.complete,
-    samples: metricEvidence.data?.samples ?? []
+    samples: metricEvidence.data?.samples ?? [],
+    ...(metricEvidence.data?.seriesState ? { seriesState: metricEvidence.data.seriesState } : {}),
+    ...(metricEvidence.data?.rawSeriesCount !== undefined ? { rawSeriesCount: metricEvidence.data.rawSeriesCount } : {}),
+    ...(metricEvidence.data?.diagnosticReason ? { diagnosticReason: metricEvidence.data.diagnosticReason } : {})
   };
 
   const requestRequirement: RequestMetricRequirement = {
@@ -320,6 +328,10 @@ function evaluateHealthGap(
   const expected = `HTTP health endpoint ${req.endpoint} responds with a 2xx status.`;
 
   if (!evidence.available) {
+    const policyDiagnostic = findNetworkPolicyBlockDiagnostic(evidence);
+    if (policyDiagnostic) {
+      return buildPolicyBlockedFinding(base, expected, policyDiagnostic.message);
+    }
     return {
       ...base,
       outcome: "unknown",
@@ -498,6 +510,10 @@ function evaluateLogGap(requirement: ExpectedLogRequirement, evidence: Inspector
   const expected = `Loki contains structured JSON logs with required fields: ${requirement.fields.join(", ") || "none"}.`;
 
   if (!evidence.available) {
+    const policyDiagnostic = findNetworkPolicyBlockDiagnostic(evidence);
+    if (policyDiagnostic) {
+      return buildPolicyBlockedFinding(base, expected, policyDiagnostic.message);
+    }
     const hasUnconfiguredDiagnostic = evidence.diagnostics.some((d) => d.code === "BACKEND_UNCONFIGURED");
     return {
       ...base,
@@ -557,12 +573,18 @@ function evaluateLogGap(requirement: ExpectedLogRequirement, evidence: Inspector
 function evaluateTraceGap(requirement: ExpectedTraceRequirement, evidence: InspectorEvidence): GapFinding {
   const base = findingBase(traceGapRule, requirement.id, "trace", evidence.provenance);
   const expected = `Jaeger contains at least one recent trace for service '${requirement.serviceName}'.`;
-  if (!evidence.available) return {
-    ...base, outcome: "unknown", expected,
-    observed: evidence.diagnostics.some((item) => item.code === "BACKEND_UNCONFIGURED")
-      ? "Jaeger trace backend is not configured." : "Jaeger trace evidence is unavailable.",
-    reason: "Missing trace data cannot prove that the application failed to emit traces."
-  };
+  if (!evidence.available) {
+    const policyDiagnostic = findNetworkPolicyBlockDiagnostic(evidence);
+    if (policyDiagnostic) {
+      return buildPolicyBlockedFinding(base, expected, policyDiagnostic.message);
+    }
+    return {
+      ...base, outcome: "unknown", expected,
+      observed: evidence.diagnostics.some((item) => item.code === "BACKEND_UNCONFIGURED")
+        ? "Jaeger trace backend is not configured." : "Jaeger trace evidence is unavailable.",
+      reason: "Missing trace data cannot prove that the application failed to emit traces."
+    };
+  }
   if (!evidence.complete || !isTraceEvidence(evidence.data)) return {
     ...base, outcome: "inconclusive", expected, observed: "Jaeger returned incomplete or malformed trace evidence.",
     reason: "Incomplete trace responses cannot support a pass or gap verdict."
@@ -603,6 +625,10 @@ function evaluateAlertGap(requirement: ExpectedAlertRequirement, evidence: Inspe
   const expected = `Prometheus has a healthy loaded alerting rule matching requirement '${requirement.id}' (severity=${requirement.severity}).`;
 
   if (!evidence.available) {
+    const policyDiagnostic = findNetworkPolicyBlockDiagnostic(evidence);
+    if (policyDiagnostic) {
+      return buildPolicyBlockedFinding(base, expected, policyDiagnostic.message);
+    }
     const hasUnconfiguredDiagnostic = evidence.diagnostics.some((d) => d.code === "BACKEND_UNCONFIGURED");
     return {
       ...base,
@@ -665,6 +691,26 @@ function evaluateAlertGap(requirement: ExpectedAlertRequirement, evidence: Inspe
 }
 
 // ─── Private helpers ───────────────────────────────────────────────────────────
+
+function findNetworkPolicyBlockDiagnostic(evidence: InspectorEvidence) {
+  return evidence.diagnostics?.find(
+    (d) => d.code === "SSRF_BLOCKED" || d.code === "REDIRECT_DISALLOWED"
+  );
+}
+
+function buildPolicyBlockedFinding(
+  base: Omit<GapFinding, "outcome" | "expected" | "observed" | "reason">,
+  expected: string,
+  detailMessage: string
+): GapFinding {
+  return {
+    ...base,
+    outcome: "unknown",
+    expected,
+    observed: "Telemetry target was blocked by deployment network security policy.",
+    reason: `${detailMessage} Blocked or unreachable telemetry does not indicate missing instrumentation.`
+  };
+}
 
 function findingBase(
   rule: GapRuleMetadata,

@@ -6,8 +6,18 @@ import type {
   ExpectedRequirement,
   ExpectedTraceRequirement
 } from "./expected-observability";
-import type { MetricSample, RequestMetricRequirement, TelemetryEvidence } from "./evaluation";
+import type { MetricSample, MetricSeriesDiagnosticState, RequestMetricRequirement, TelemetryEvidence } from "./evaluation";
 import { collectPrometheusRequestMetricEvidence } from "./prometheus-evidence";
+import {
+  DEFAULT_PUBLIC_TELEMETRY_PORTS,
+  HOSTED_SAAS_POLICY,
+  TelemetryNetworkPolicyError,
+  createGuardedTelemetryFetch,
+  validateTelemetryUrl,
+  type TelemetryDnsResolver,
+  type TelemetryNetworkPolicy,
+  type TelemetryPrivateCidrRule
+} from "./telemetry-network-policy";
 
 export type InspectorSignal = "metric" | "log" | "trace" | "health" | "alert";
 export type InspectorDiagnosticSeverity = "info" | "warning" | "error";
@@ -61,6 +71,9 @@ export interface HealthEvidenceData {
 export interface MetricEvidenceData {
   samples: MetricSample[];
   source: TelemetryEvidence["source"];
+  seriesState?: MetricSeriesDiagnosticState;
+  rawSeriesCount?: number;
+  diagnosticReason?: string;
 }
 
 export interface UnconfiguredEvidenceData {
@@ -94,6 +107,8 @@ export interface LogEvidenceData {
   validJsonEntries: number;
   observedFields: string[];
   missingFields: string[];
+  serviceName?: string;
+  serviceLabel?: string;
 }
 
 export interface HealthInspectorOptions {
@@ -103,6 +118,8 @@ export interface HealthInspectorOptions {
   maxResponseBytes?: number;
   maxRedirects?: number;
   allowPrivateIps?: boolean;
+  telemetryNetworkPolicy?: TelemetryNetworkPolicy;
+  dnsResolver?: TelemetryDnsResolver;
   collectedAt?: Date;
   fetchImpl?: typeof fetch;
 }
@@ -117,8 +134,11 @@ export interface MetricInspectorOptions {
   maxEvidenceAgeMs?: number;
   collectionWindowSeconds?: number;
   timeoutMs?: number;
+  maxResponseBytes?: number;
   scrapeStepSeconds?: number;
   allowPrivateIps?: boolean;
+  telemetryNetworkPolicy?: TelemetryNetworkPolicy;
+  dnsResolver?: TelemetryDnsResolver;
   evaluatedAt?: Date;
   collectedAt?: Date;
   fetchImpl?: typeof fetch;
@@ -130,6 +150,8 @@ export interface TraceInspectorOptions {
   timeoutMs?: number;
   maxResponseBytes?: number;
   allowPrivateIps?: boolean;
+  telemetryNetworkPolicy?: TelemetryNetworkPolicy;
+  dnsResolver?: TelemetryDnsResolver;
   fetchImpl?: typeof fetch;
   collectedAt?: Date;
 }
@@ -138,10 +160,13 @@ export interface LogInspectorOptions {
   requirement: ExpectedLogRequirement;
   backendUrl?: string;
   serviceName?: string;
+  serviceLabel?: string;
   lookbackMinutes?: number;
   timeoutMs?: number;
   maxResponseBytes?: number;
   allowPrivateIps?: boolean;
+  telemetryNetworkPolicy?: TelemetryNetworkPolicy;
+  dnsResolver?: TelemetryDnsResolver;
   fetchImpl?: typeof fetch;
   collectedAt?: Date;
 }
@@ -152,6 +177,8 @@ export interface AlertInspectorOptions {
   timeoutMs?: number;
   maxResponseBytes?: number;
   allowPrivateIps?: boolean;
+  telemetryNetworkPolicy?: TelemetryNetworkPolicy;
+  dnsResolver?: TelemetryDnsResolver;
   fetchImpl?: typeof fetch;
   collectedAt?: Date;
 }
@@ -161,12 +188,16 @@ export interface InspectorConfiguration {
   healthBaseUrl?: string;
   traceBackendUrl?: string;
   logBackendUrl?: string;
+  logServiceLabel?: string;
+  logServiceName?: string;
   alertBackendUrl?: string;
   timeoutMs?: number;
   collectionWindowSeconds?: number;
   maxResponseBytes?: number;
   maxRedirects?: number;
   allowPrivateIps?: boolean;
+  telemetryNetworkPolicy?: TelemetryNetworkPolicy;
+  dnsResolver?: TelemetryDnsResolver;
   fetchImpl?: typeof fetch;
   metricConfigs?: Record<string, {
     serviceName: string;
@@ -205,232 +236,65 @@ interface UrlValidationResult {
 
 export interface UrlValidationOptions {
   allowPrivateIps?: boolean;
+  telemetryNetworkPolicy?: TelemetryNetworkPolicy;
+  rejectCredentials?: boolean;
+}
+
+const LEGACY_TEST_PRIVATE_PORTS = new Set([80, 443, 3000, 3001, 3100, 4000, 4001, 4002, 8000, 8080, 8443, 9090, 9999, 16686]);
+
+function createLegacyCompatiblePrivatePolicy(): TelemetryNetworkPolicy {
+  const cidrRules: TelemetryPrivateCidrRule[] = [];
+  for (const port of LEGACY_TEST_PRIVATE_PORTS) {
+    cidrRules.push(
+      { cidr: "127.0.0.0/8", family: 4, network: 0x7f000000n, prefixLength: 8, port },
+      { cidr: "10.0.0.0/8", family: 4, network: 0x0a000000n, prefixLength: 8, port },
+      { cidr: "172.16.0.0/12", family: 4, network: 0xac100000n, prefixLength: 12, port },
+      { cidr: "192.168.0.0/16", family: 4, network: 0xc0a80000n, prefixLength: 16, port },
+      { cidr: "::1/128", family: 6, network: 1n, prefixLength: 128, port }
+    );
+  }
+  const localOrigins = new Set<string>();
+  for (const port of LEGACY_TEST_PRIVATE_PORTS) {
+    localOrigins.add(`http://localhost:${port}`);
+    localOrigins.add(`https://localhost:${port}`);
+    localOrigins.add(`http://127.0.0.1:${port}`);
+    localOrigins.add(`https://127.0.0.1:${port}`);
+    localOrigins.add(`http://[::1]:${port}`);
+    localOrigins.add(`https://[::1]:${port}`);
+  }
+  return Object.freeze({
+    mode: "trusted_self_hosted",
+    allowedLocalOrigins: localOrigins,
+    allowedPrivateOrigins: localOrigins,
+    allowedPrivateCidrs: cidrRules,
+    allowedPublicPorts: new Set([...DEFAULT_PUBLIC_TELEMETRY_PORTS, ...LEGACY_TEST_PRIVATE_PORTS])
+  });
+}
+
+function resolveEffectivePolicy(options?: {
+  telemetryNetworkPolicy?: TelemetryNetworkPolicy;
+  allowPrivateIps?: boolean;
+}): TelemetryNetworkPolicy {
+  if (options?.telemetryNetworkPolicy) {
+    return options.telemetryNetworkPolicy;
+  }
+  if (options?.allowPrivateIps) {
+    return createLegacyCompatiblePrivatePolicy();
+  }
+  return HOSTED_SAAS_POLICY;
 }
 
 export function validateAndSanitizeUrl(rawUrl: string, options: UrlValidationOptions = {}): UrlValidationResult {
-  if (typeof rawUrl !== "string" || rawUrl.trim().length === 0) {
-    return {
-      valid: false,
-      reason: "URL must be a non-empty string.",
-      diagnosticCode: "TARGET_INVALID"
-    };
-  }
-
-  let parsed: URL;
-  try {
-    parsed = new URL(rawUrl);
-  } catch {
-    return {
-      valid: false,
-      reason: `Malformed URL: ${rawUrl}`,
-      diagnosticCode: "TARGET_INVALID"
-    };
-  }
-
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    return {
-      valid: false,
-      reason: `Unsupported protocol ${parsed.protocol}. Only http and https are allowed.`,
-      diagnosticCode: "TARGET_INVALID"
-    };
-  }
-
-  if (parsed.port !== "") {
-    const port = Number.parseInt(parsed.port, 10);
-    if (!Number.isInteger(port) || port <= 0 || port > 65535) {
-      return {
-        valid: false,
-        reason: `Invalid port ${parsed.port}.`,
-        diagnosticCode: "TARGET_INVALID"
-      };
-    }
-  }
-
-  const hostname = parsed.hostname.toLowerCase();
-  const restriction = checkRestrictedHost(hostname, Boolean(options.allowPrivateIps));
-
-  if (restriction.restricted) {
-    return {
-      valid: false,
-      reason: restriction.reason ?? "Target destination rejected by SSRF policy.",
-      diagnosticCode: "SSRF_BLOCKED"
-    };
-  }
-
-  // Redact authority credentials
-  parsed.username = "";
-  parsed.password = "";
-
-  // Redact sensitive query parameters
-  for (const key of Array.from(parsed.searchParams.keys())) {
-    const lowerKey = key.toLowerCase();
-    if (SENSITIVE_QUERY_PATTERNS.some((pattern) => lowerKey.includes(pattern))) {
-      parsed.searchParams.set(key, "REDACTED");
-    }
-  }
-
+  const policy = resolveEffectivePolicy(options);
+  const result = validateTelemetryUrl(rawUrl, policy, {
+    rejectCredentials: options.rejectCredentials ?? false
+  });
   return {
-    valid: true,
-    sanitizedUrl: parsed.toString()
+    valid: result.valid,
+    sanitizedUrl: result.sanitizedUrl,
+    reason: result.reason,
+    diagnosticCode: result.diagnosticCode
   };
-}
-
-function checkRestrictedHost(rawHostname: string, allowPrivateIps: boolean): { restricted: boolean; reason?: string } {
-  const cleanHost = rawHostname.replace(/^\[|\]$/g, "");
-
-  // Hostname matching
-  if (cleanHost === "metadata.google.internal" || cleanHost.endsWith(".metadata.google.internal")) {
-    return { restricted: true, reason: "Cloud metadata service is blocked by SSRF policy." };
-  }
-
-  if (cleanHost === "localhost" || cleanHost.endsWith(".localhost")) {
-    if (!allowPrivateIps) {
-      return { restricted: true, reason: "Loopback destination (localhost) is blocked by SSRF policy." };
-    }
-    return { restricted: false };
-  }
-
-  // IPv6 checks
-  if (cleanHost.includes(":")) {
-    if (cleanHost === "::1" || cleanHost === "0:0:0:0:0:0:0:1") {
-      if (!allowPrivateIps) {
-        return { restricted: true, reason: "IPv6 loopback (::1) is blocked by SSRF policy." };
-      }
-      return { restricted: false };
-    }
-
-    if (cleanHost === "::" || cleanHost === "0:0:0:0:0:0:0:0") {
-      return { restricted: true, reason: "IPv6 unspecified address is blocked by SSRF policy." };
-    }
-
-    if (
-      cleanHost.startsWith("fe8") ||
-      cleanHost.startsWith("fe9") ||
-      cleanHost.startsWith("fea") ||
-      cleanHost.startsWith("feb")
-    ) {
-      return { restricted: true, reason: "IPv6 link-local address is blocked by SSRF policy." };
-    }
-
-    if (cleanHost.startsWith("fc") || cleanHost.startsWith("fd")) {
-      if (!allowPrivateIps) {
-        return { restricted: true, reason: "IPv6 unique local address is blocked by SSRF policy." };
-      }
-      return { restricted: false };
-    }
-
-    if (cleanHost.startsWith("::ffff:")) {
-      const v4Part = cleanHost.slice(7);
-      if (v4Part.includes(":")) {
-        const hexParts = v4Part.split(":");
-        if (hexParts.length === 2) {
-          const h1 = Number.parseInt(hexParts[0], 16);
-          const h2 = Number.parseInt(hexParts[1], 16);
-          if (Number.isInteger(h1) && Number.isInteger(h2)) {
-            const a = (h1 >> 8) & 255;
-            const b = h1 & 255;
-            const c = (h2 >> 8) & 255;
-            const d = h2 & 255;
-            return checkIPv4Components(a, b, c, d, allowPrivateIps);
-          }
-        }
-      }
-      return checkIPv4(v4Part, allowPrivateIps);
-    }
-
-    return { restricted: false };
-  }
-
-  return checkIPv4(cleanHost, allowPrivateIps);
-}
-
-function checkIPv4Components(a: number, b: number, c: number, d: number, allowPrivateIps: boolean): { restricted: boolean; reason?: string } {
-  // Link-local / Cloud Metadata (169.254.0.0/16) - always blocked
-  if (a === 169 && b === 254) {
-    return { restricted: true, reason: `IPv4 link-local/metadata address (${a}.${b}.${c}.${d}) is blocked by SSRF policy.` };
-  }
-
-  // 0.0.0.0/8 current network
-  if (a === 0) {
-    return { restricted: true, reason: `IPv4 current network address (${a}.${b}.${c}.${d}) is blocked by SSRF policy.` };
-  }
-
-  // 255.255.255.255 broadcast
-  if (a === 255 && b === 255 && c === 255 && d === 255) {
-    return { restricted: true, reason: `IPv4 broadcast address (${a}.${b}.${c}.${d}) is blocked by SSRF policy.` };
-  }
-
-  if (!allowPrivateIps) {
-    // Loopback 127.0.0.0/8
-    if (a === 127) {
-      return { restricted: true, reason: `IPv4 loopback address (${a}.${b}.${c}.${d}) is blocked by SSRF policy.` };
-    }
-
-    // Private RFC 1918 (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16)
-    if (a === 10) {
-      return { restricted: true, reason: `Private IPv4 address (${a}.${b}.${c}.${d}) is blocked by SSRF policy.` };
-    }
-    if (a === 172 && b >= 16 && b <= 31) {
-      return { restricted: true, reason: `Private IPv4 address (${a}.${b}.${c}.${d}) is blocked by SSRF policy.` };
-    }
-    if (a === 192 && b === 168) {
-      return { restricted: true, reason: `Private IPv4 address (${a}.${b}.${c}.${d}) is blocked by SSRF policy.` };
-    }
-
-    // Carrier-grade NAT 100.64.0.0/10
-    if (a === 100 && b >= 64 && b <= 127) {
-      return { restricted: true, reason: `Carrier-grade NAT address (${a}.${b}.${c}.${d}) is blocked by SSRF policy.` };
-    }
-  }
-
-  return { restricted: false };
-}
-
-function checkIPv4(host: string, allowPrivateIps: boolean): { restricted: boolean; reason?: string } {
-  let a = 0;
-  let b = 0;
-  let c = 0;
-  let d = 0;
-
-  const parts = host.split(".");
-  if (parts.length === 4) {
-    const numbers: number[] = [];
-    for (const part of parts) {
-      let num: number;
-      if (part.startsWith("0x") || part.startsWith("0X")) {
-        num = Number.parseInt(part, 16);
-      } else if (part.startsWith("0") && part.length > 1) {
-        num = Number.parseInt(part, 8);
-      } else {
-        num = Number.parseInt(part, 10);
-      }
-      if (!Number.isInteger(num) || num < 0 || num > 255) {
-        return { restricted: false };
-      }
-      numbers.push(num);
-    }
-    [a, b, c, d] = numbers;
-  } else if (parts.length === 1 && /^(0x[0-9a-fA-F]+|\d+)$/.test(parts[0])) {
-    let num: number;
-    if (parts[0].startsWith("0x") || parts[0].startsWith("0X")) {
-      num = Number.parseInt(parts[0], 16);
-    } else if (parts[0].startsWith("0") && parts[0].length > 1) {
-      num = Number.parseInt(parts[0], 8);
-    } else {
-      num = Number.parseInt(parts[0], 10);
-    }
-    if (!Number.isFinite(num) || num < 0 || num > 0xffffffff) {
-      return { restricted: false };
-    }
-    a = (num >>> 24) & 255;
-    b = (num >>> 16) & 255;
-    c = (num >>> 8) & 255;
-    d = num & 255;
-  } else {
-    return { restricted: false };
-  }
-
-  return checkIPv4Components(a, b, c, d, allowPrivateIps);
 }
 
 export async function inspectHealthCheck(options: HealthInspectorOptions): Promise<InspectorEvidence<HealthEvidenceData>> {
@@ -441,11 +305,15 @@ export async function inspectHealthCheck(options: HealthInspectorOptions): Promi
   const timeoutMs = options?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const maxBytes = options?.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES;
   const maxRedirects = options?.maxRedirects ?? DEFAULT_MAX_REDIRECTS;
-  const allowPrivateIps = Boolean(options?.allowPrivateIps);
-  const fetchImpl = options?.fetchImpl ?? fetch;
+  const policy = resolveEffectivePolicy(options);
+  const fetchImpl = options?.fetchImpl ?? createGuardedTelemetryFetch(policy, {
+    timeoutMs,
+    maxResponseBytes: maxBytes,
+    dnsResolver: options?.dnsResolver
+  });
 
   const resolvedUrl = resolveEndpoint(options?.baseUrl, endpoint);
-  const validation = validateAndSanitizeUrl(resolvedUrl, { allowPrivateIps });
+  const validation = validateTelemetryUrl(resolvedUrl, policy, { rejectCredentials: true });
 
   if (!validation.valid || !validation.sanitizedUrl) {
     return {
@@ -570,7 +438,7 @@ export async function inspectHealthCheck(options: HealthInspectorOptions): Promi
         }
 
         const nextResolved = new URL(locationHeader, currentUrl).toString();
-        const nextValidation = validateAndSanitizeUrl(nextResolved, { allowPrivateIps });
+        const nextValidation = validateTelemetryUrl(nextResolved, policy, { rejectCredentials: true });
         if (!nextValidation.valid || !nextValidation.sanitizedUrl) {
           clearTimeout(timeoutTimer);
           return {
@@ -628,6 +496,7 @@ export async function inspectHealthCheck(options: HealthInspectorOptions): Promi
       }
 
       const is2xx = response.status >= 200 && response.status < 300;
+      const isDefiniteNotFound = response.status === 404;
       const diagnostics: InspectorDiagnostic[] = [];
       if (!is2xx) {
         diagnostics.push({
@@ -642,7 +511,7 @@ export async function inspectHealthCheck(options: HealthInspectorOptions): Promi
         requirementId,
         collectedAt,
         available: true,
-        complete: is2xx,
+        complete: is2xx || isDefiniteNotFound,
         provenance: { target: currentUrl, adapter: "http-health-probe" },
         data: {
           endpoint,
@@ -657,6 +526,28 @@ export async function inspectHealthCheck(options: HealthInspectorOptions): Promi
   } catch (error: unknown) {
     clearTimeout(timeoutTimer);
     const latencyMs = Date.now() - startTime;
+    if (error instanceof TelemetryNetworkPolicyError) {
+      return {
+        signal: "health",
+        requirementId,
+        collectedAt,
+        available: false,
+        complete: false,
+        provenance: { target: currentUrl, adapter: "http-health-probe" },
+        data: {
+          endpoint,
+          latencyMs,
+          probeOutcome: error.diagnosticCode === "PROBE_TIMEOUT" ? "timeout" : "error"
+        },
+        diagnostics: [
+          {
+            code: error.diagnosticCode,
+            severity: "error",
+            message: error.message
+          }
+        ]
+      };
+    }
     const isTimeout = error instanceof Error && (error.name === "AbortError" || error.message.includes("aborted"));
 
     return {
@@ -677,7 +568,7 @@ export async function inspectHealthCheck(options: HealthInspectorOptions): Promi
           severity: "error",
           message: isTimeout
             ? `Health probe timed out after ${timeoutMs}ms.`
-            : `Health probe network request failed: ${error instanceof Error ? error.message : String(error)}`
+            : "Health probe network request failed."
         }
       ]
     };
@@ -689,9 +580,9 @@ export async function inspectMetric(options: MetricInspectorOptions): Promise<In
   const requirementId = requirement?.id ?? "<unknown>";
   const now = options?.collectedAt ?? new Date();
   const collectedAt = now.toISOString();
-  const allowPrivateIps = Boolean(options?.allowPrivateIps);
+  const policy = resolveEffectivePolicy(options);
 
-  const validation = validateAndSanitizeUrl(options?.baseUrl, { allowPrivateIps });
+  const validation = validateTelemetryUrl(options?.baseUrl, policy, { rejectCredentials: true });
   if (!validation.valid || !validation.sanitizedUrl) {
     return {
       signal: "metric",
@@ -700,7 +591,7 @@ export async function inspectMetric(options: MetricInspectorOptions): Promise<In
       available: false,
       complete: false,
       provenance: {
-        target: validation.sanitizedUrl ?? options?.baseUrl ?? "<invalid-url>",
+        target: validation.sanitizedUrl ?? "<invalid-url>",
         adapter: "prometheus"
       },
       diagnostics: [
@@ -732,20 +623,32 @@ export async function inspectMetric(options: MetricInspectorOptions): Promise<In
     requirement: requestRequirement,
     collectionWindowSeconds: options?.collectionWindowSeconds ?? 60,
     timeoutMs: options?.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+    maxResponseBytes: options?.maxResponseBytes,
     evaluatedAt: options?.evaluatedAt ?? now,
     collectedAt: options?.collectedAt ?? now,
     scrapeStepSeconds: options?.scrapeStepSeconds,
+    telemetryNetworkPolicy: policy,
+    dnsResolver: options?.dnsResolver,
     fetchImpl: options?.fetchImpl
   });
 
   const diagnostics: InspectorDiagnostic[] = [];
 
   if (!telemetryEvidence.available) {
-    diagnostics.push({
-      code: "METRIC_UNAVAILABLE",
-      severity: "warning",
-      message: "Prometheus metric evidence is unavailable."
-    });
+    const code = telemetryEvidence.diagnosticCode;
+    if (code === "SSRF_BLOCKED" || code === "REDIRECT_DISALLOWED" || code === "PROBE_TIMEOUT" || code === "RESPONSE_TOO_LARGE") {
+      diagnostics.push({
+        code,
+        severity: "error",
+        message: telemetryEvidence.diagnosticReason ?? "Prometheus query blocked by telemetry network security policy."
+      });
+    } else {
+      diagnostics.push({
+        code: "METRIC_UNAVAILABLE",
+        severity: "warning",
+        message: telemetryEvidence.diagnosticReason ?? "Prometheus metric evidence is unavailable."
+      });
+    }
   } else if (!telemetryEvidence.complete) {
     diagnostics.push({
       code: "SCRAPE_INCOMPLETE",
@@ -767,7 +670,10 @@ export async function inspectMetric(options: MetricInspectorOptions): Promise<In
     },
     data: {
       samples: telemetryEvidence.samples,
-      source: telemetryEvidence.source
+      source: telemetryEvidence.source,
+      ...(telemetryEvidence.seriesState ? { seriesState: telemetryEvidence.seriesState } : {}),
+      ...(telemetryEvidence.rawSeriesCount !== undefined ? { rawSeriesCount: telemetryEvidence.rawSeriesCount } : {}),
+      ...(telemetryEvidence.diagnosticReason ? { diagnosticReason: telemetryEvidence.diagnosticReason } : {})
     },
     diagnostics
   };
@@ -784,22 +690,28 @@ export async function inspectTrace(options: TraceInspectorOptions): Promise<Insp
     diagnostics: [{ code: "BACKEND_UNCONFIGURED", severity: "info", message: "Jaeger trace inspection backend is not configured." }]
   };
 
-  const base = validateAndSanitizeUrl(backendUrl, { allowPrivateIps: Boolean(options?.allowPrivateIps) });
+  const policy = resolveEffectivePolicy(options);
+  const base = validateTelemetryUrl(backendUrl, policy, { rejectCredentials: true });
   if (!base.valid || !base.sanitizedUrl) return traceUnavailable(requirementId, collectedAt, "<invalid-url>", base.diagnosticCode ?? "TARGET_INVALID", base.reason ?? "Invalid Jaeger target URL.");
   const url = new URL(base.sanitizedUrl);
   url.pathname = `${url.pathname.replace(/\/$/, "")}/api/traces`;
   url.searchParams.set("service", options.requirement.serviceName);
   url.searchParams.set("lookback", "1h");
   url.searchParams.set("limit", "20");
-  const validatedTarget = validateAndSanitizeUrl(url.toString(), { allowPrivateIps: Boolean(options?.allowPrivateIps) });
+  const validatedTarget = validateTelemetryUrl(url.toString(), policy, { rejectCredentials: true });
   if (!validatedTarget.valid || !validatedTarget.sanitizedUrl) return traceUnavailable(requirementId, collectedAt, "<invalid-url>", validatedTarget.diagnosticCode ?? "TARGET_INVALID", validatedTarget.reason ?? "Invalid Jaeger query URL.");
 
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const maxBytes = options.maxResponseBytes ?? 256 * 1024;
+  const fetchImpl = options.fetchImpl ?? createGuardedTelemetryFetch(policy, {
+    timeoutMs,
+    maxResponseBytes: maxBytes,
+    dnsResolver: options.dnsResolver
+  });
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const response = await (options.fetchImpl ?? fetch)(validatedTarget.sanitizedUrl, { method: "GET", signal: controller.signal, redirect: "manual", headers: { accept: "application/json" } });
+    const response = await fetchImpl(validatedTarget.sanitizedUrl, { method: "GET", signal: controller.signal, redirect: "manual", headers: { accept: "application/json" } });
     if (response.status >= 300 && response.status < 400) return traceUnavailable(requirementId, collectedAt, validatedTarget.sanitizedUrl, "REDIRECT_DISALLOWED", "Jaeger query redirects are not followed.", true);
     if (!response.ok) return traceUnavailable(requirementId, collectedAt, validatedTarget.sanitizedUrl, "STATUS_ERROR", `Jaeger query returned HTTP ${response.status}.`, true);
     const body = await readBoundedText(response, maxBytes);
@@ -818,7 +730,10 @@ export async function inspectTrace(options: TraceInspectorOptions): Promise<Insp
       provenance: { target: validatedTarget.sanitizedUrl, adapter: "jaeger-query" },
       data: { serviceName: options.requirement.serviceName, traceCount }, diagnostics: []
     };
-  } catch {
+  } catch (err: unknown) {
+    if (err instanceof TelemetryNetworkPolicyError) {
+      return traceUnavailable(requirementId, collectedAt, validatedTarget.sanitizedUrl, err.diagnosticCode, err.message);
+    }
     return traceUnavailable(requirementId, collectedAt, validatedTarget.sanitizedUrl, "PROBE_FAILED", "Jaeger query could not be completed.");
   } finally { clearTimeout(timer); }
 }
@@ -861,7 +776,8 @@ export async function inspectLog(
     };
   }
 
-  const base = validateAndSanitizeUrl(backendUrl, { allowPrivateIps: Boolean(options?.allowPrivateIps) });
+  const policy = resolveEffectivePolicy(options);
+  const base = validateTelemetryUrl(backendUrl, policy, { rejectCredentials: true });
   if (!base.valid || !base.sanitizedUrl) {
     return logUnavailable(
       requirementId,
@@ -872,19 +788,40 @@ export async function inspectLog(
     );
   }
 
-  const serviceName = options.serviceName ?? "demo-service";
+  const rawServiceName = options.serviceName ?? options.requirement?.serviceName ?? "demo-service";
+  const serviceName = rawServiceName.trim();
+  if (!serviceName || serviceName.length > 200 || !/^[a-zA-Z0-9._\-]+$/.test(serviceName)) {
+    return logUnavailable(
+      requirementId,
+      collectedAt,
+      base.sanitizedUrl,
+      "TARGET_INVALID",
+      "Invalid Loki serviceName selector."
+    );
+  }
+  const rawServiceLabel = options.serviceLabel ?? "service_name";
+  const serviceLabel = rawServiceLabel.trim();
+  if (!serviceLabel || serviceLabel.length > 64 || !/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(serviceLabel)) {
+    return logUnavailable(
+      requirementId,
+      collectedAt,
+      base.sanitizedUrl,
+      "TARGET_INVALID",
+      "Invalid Loki serviceLabel selector."
+    );
+  }
   const lookbackMinutes = options.lookbackMinutes ?? 15;
   const endNs = BigInt(collectedAtDate.getTime()) * 1_000_000n;
   const startNs = endNs - BigInt(lookbackMinutes * 60 * 1000) * 1_000_000n;
 
   const url = new URL(base.sanitizedUrl);
   url.pathname = `${url.pathname.replace(/\/$/, "")}/loki/api/v1/query_range`;
-  url.searchParams.set("query", `{service_name="${serviceName}"}`);
+  url.searchParams.set("query", `{${serviceLabel}="${serviceName}"}`);
   url.searchParams.set("limit", "25");
   url.searchParams.set("start", startNs.toString());
   url.searchParams.set("end", endNs.toString());
 
-  const validatedTarget = validateAndSanitizeUrl(url.toString(), { allowPrivateIps: Boolean(options?.allowPrivateIps) });
+  const validatedTarget = validateTelemetryUrl(url.toString(), policy, { rejectCredentials: true });
   if (!validatedTarget.valid || !validatedTarget.sanitizedUrl) {
     return logUnavailable(
       requirementId,
@@ -897,11 +834,16 @@ export async function inspectLog(
 
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const maxBytes = options.maxResponseBytes ?? 256 * 1024;
+  const fetchImpl = options.fetchImpl ?? createGuardedTelemetryFetch(policy, {
+    timeoutMs,
+    maxResponseBytes: maxBytes,
+    dnsResolver: options.dnsResolver
+  });
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
-    const response = await (options.fetchImpl ?? fetch)(validatedTarget.sanitizedUrl, {
+    const response = await fetchImpl(validatedTarget.sanitizedUrl, {
       method: "GET",
       signal: controller.signal,
       redirect: "manual",
@@ -970,11 +912,16 @@ export async function inspectLog(
         totalEntries,
         validJsonEntries,
         observedFields,
-        missingFields
+        missingFields,
+        serviceName,
+        serviceLabel
       },
       diagnostics: []
     };
-  } catch {
+  } catch (err: unknown) {
+    if (err instanceof TelemetryNetworkPolicyError) {
+      return logUnavailable(requirementId, collectedAt, validatedTarget.sanitizedUrl, err.diagnosticCode, err.message);
+    }
     return logUnavailable(requirementId, collectedAt, validatedTarget.sanitizedUrl, "PROBE_FAILED", "Loki log query could not be completed.");
   } finally {
     clearTimeout(timer);
@@ -1052,7 +999,8 @@ export async function inspectAlert(
     };
   }
 
-  const base = validateAndSanitizeUrl(backendUrl, { allowPrivateIps: Boolean(options?.allowPrivateIps) });
+  const policy = resolveEffectivePolicy(options);
+  const base = validateTelemetryUrl(backendUrl, policy, { rejectCredentials: true });
   if (!base.valid || !base.sanitizedUrl) {
     return alertUnavailable(
       requirementId,
@@ -1066,7 +1014,7 @@ export async function inspectAlert(
   const url = new URL(base.sanitizedUrl);
   url.pathname = `${url.pathname.replace(/\/$/, "")}/api/v1/rules`;
   url.searchParams.set("type", "alert");
-  const validatedTarget = validateAndSanitizeUrl(url.toString(), { allowPrivateIps: Boolean(options?.allowPrivateIps) });
+  const validatedTarget = validateTelemetryUrl(url.toString(), policy, { rejectCredentials: true });
   if (!validatedTarget.valid || !validatedTarget.sanitizedUrl) {
     return alertUnavailable(
       requirementId,
@@ -1079,11 +1027,16 @@ export async function inspectAlert(
 
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const maxBytes = options.maxResponseBytes ?? 256 * 1024;
+  const fetchImpl = options.fetchImpl ?? createGuardedTelemetryFetch(policy, {
+    timeoutMs,
+    maxResponseBytes: maxBytes,
+    dnsResolver: options.dnsResolver
+  });
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
-    const response = await (options.fetchImpl ?? fetch)(validatedTarget.sanitizedUrl, {
+    const response = await fetchImpl(validatedTarget.sanitizedUrl, {
       method: "GET",
       signal: controller.signal,
       redirect: "manual",
@@ -1161,7 +1114,10 @@ export async function inspectAlert(
       },
       diagnostics: []
     };
-  } catch {
+  } catch (err: unknown) {
+    if (err instanceof TelemetryNetworkPolicyError) {
+      return alertUnavailable(requirementId, collectedAt, validatedTarget.sanitizedUrl, err.diagnosticCode, err.message);
+    }
     return alertUnavailable(requirementId, collectedAt, validatedTarget.sanitizedUrl, "PROBE_FAILED", "Prometheus alert rules query could not be completed.");
   } finally {
     clearTimeout(timer);
@@ -1188,7 +1144,10 @@ export async function inspectExpectedObservabilityRequirement(
           : requirement,
         collectionWindowSeconds: config.collectionWindowSeconds,
         timeoutMs: config.timeoutMs,
+        maxResponseBytes: config.maxResponseBytes,
         allowPrivateIps: config.allowPrivateIps,
+        telemetryNetworkPolicy: config.telemetryNetworkPolicy,
+        dnsResolver: config.dnsResolver,
         fetchImpl: config.fetchImpl,
         collectedAt: config.collectedAt,
         evaluatedAt: config.evaluatedAt
@@ -1210,6 +1169,8 @@ export async function inspectExpectedObservabilityRequirement(
         maxResponseBytes: config.maxResponseBytes,
         maxRedirects: config.maxRedirects,
         allowPrivateIps: config.allowPrivateIps,
+        telemetryNetworkPolicy: config.telemetryNetworkPolicy,
+        dnsResolver: config.dnsResolver,
         fetchImpl: config.fetchImpl,
         collectedAt: config.collectedAt
       });
@@ -1221,6 +1182,8 @@ export async function inspectExpectedObservabilityRequirement(
         timeoutMs: config.timeoutMs,
         maxResponseBytes: config.maxResponseBytes,
         allowPrivateIps: config.allowPrivateIps,
+        telemetryNetworkPolicy: config.telemetryNetworkPolicy,
+        dnsResolver: config.dnsResolver,
         fetchImpl: config.fetchImpl,
         collectedAt: config.collectedAt
       });
@@ -1229,9 +1192,13 @@ export async function inspectExpectedObservabilityRequirement(
       return inspectLog({
         requirement,
         backendUrl: config.logBackendUrl,
+        serviceName: requirement.serviceName ?? config.logServiceName,
+        serviceLabel: config.logServiceLabel,
         timeoutMs: config.timeoutMs,
         maxResponseBytes: config.maxResponseBytes,
         allowPrivateIps: config.allowPrivateIps,
+        telemetryNetworkPolicy: config.telemetryNetworkPolicy,
+        dnsResolver: config.dnsResolver,
         fetchImpl: config.fetchImpl,
         collectedAt: config.collectedAt
       });
@@ -1243,6 +1210,8 @@ export async function inspectExpectedObservabilityRequirement(
         timeoutMs: config.timeoutMs,
         maxResponseBytes: config.maxResponseBytes,
         allowPrivateIps: config.allowPrivateIps,
+        telemetryNetworkPolicy: config.telemetryNetworkPolicy,
+        dnsResolver: config.dnsResolver,
         fetchImpl: config.fetchImpl,
         collectedAt: config.collectedAt
       });

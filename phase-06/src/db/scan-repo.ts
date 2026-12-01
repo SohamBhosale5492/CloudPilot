@@ -7,6 +7,7 @@ export type ScanStatus = "pending" | "running" | "completed" | "failed";
 
 export interface CreateScanInput {
   tenantId: string;
+  organizationId?: string | null;
   projectId: string;
   triggeredById?: string;
   maxAttempts?: number;
@@ -66,12 +67,15 @@ export class ScanRepository {
       return await this.prisma.scan.create({
         data: {
           tenantId: input.tenantId,
+          ...(input.organizationId !== undefined ? { organizationId: input.organizationId } : {}),
           projectId: input.projectId,
+          recordOrigin: "execution",
+          sourceScanId: null,
           status: "pending",
           triggeredById: input.triggeredById ?? null,
           maxAttempts: input.maxAttempts ?? 3,
           modelOverride: (input.modelOverride as Prisma.InputJsonValue) ?? Prisma.JsonNull
-        }
+        } as Prisma.ScanUncheckedCreateInput
       });
     } catch (err: unknown) {
       if (
@@ -194,6 +198,8 @@ export class ScanRepository {
         scans.tenant_id AS "tenantId",
         scans.organization_id AS "organizationId",
         scans.project_id AS "projectId",
+        scans.record_origin AS "recordOrigin",
+        scans.source_scan_id AS "sourceScanId",
         scans.status,
         scans.triggered_by_id AS "triggeredById",
         scans.started_at AS "startedAt",
@@ -220,6 +226,8 @@ export class ScanRepository {
       tenantId: (row.tenantId ?? row.tenant_id) as string,
       organizationId: ((row.organizationId ?? row.organization_id) as string | null) ?? null,
       projectId: (row.projectId ?? row.project_id) as string,
+      recordOrigin: ((row.recordOrigin ?? row.record_origin) as string | null) ?? null,
+      sourceScanId: ((row.sourceScanId ?? row.source_scan_id) as string | null) ?? null,
       status: row.status as string,
       triggeredById: ((row.triggeredById ?? row.triggered_by_id) as string) ?? null,
       startedAt: ((row.startedAt ?? row.started_at) as Date) ?? null,
@@ -331,10 +339,12 @@ export class ScanRepository {
       });
 
       // 3. Atomically publish findings for the successful attempt
+      const scanOrganizationId = (scan as { organizationId?: string | null }).organizationId ?? null;
       if (findings.length > 0) {
         await tx.finding.createMany({
           data: findings.map((f) => ({
             tenantId: lease.tenantId,
+            ...(scanOrganizationId ? { organizationId: scanOrganizationId } : {}),
             projectId: lease.projectId,
             scanId: lease.scanId,
             attemptNumber,
@@ -347,20 +357,21 @@ export class ScanRepository {
             observed: f.observed,
             reason: f.reason,
             evidenceJson: (f.evidenceJson as Prisma.InputJsonValue) ?? Prisma.JsonNull
-          }))
+          })) as Prisma.FindingCreateManyInput[]
         });
       }
 
       await tx.auditEvent.create({
         data: {
           tenantId: lease.tenantId,
+          ...(scanOrganizationId ? { organizationId: scanOrganizationId } : {}),
           projectId: lease.projectId,
           actorId,
           action: "SCAN_COMPLETED",
           resourceType: "scan",
           resourceId: lease.scanId,
           metadataJson: { totalFindings: findings.length } as Prisma.InputJsonValue
-        }
+        } as Prisma.AuditEventUncheckedCreateInput
       });
 
       if (findings.some((f) => f.outcome === "pass")) {
@@ -395,13 +406,14 @@ export class ScanRepository {
           await tx.auditEvent.createMany({
             data: invalidated.map((row) => ({
               tenantId: lease.tenantId,
+              ...(scanOrganizationId ? { organizationId: scanOrganizationId } : {}),
               projectId: lease.projectId,
               actorId,
               action: "REMEDIATION_PROPOSAL_INVALIDATED",
               resourceType: "remediation",
               resourceId: row.id,
               metadataJson: { reason: "finding_resolved", resolvedScanId: lease.scanId } as Prisma.InputJsonValue
-            }))
+            })) as Prisma.AuditEventCreateManyInput[]
           });
         }
       }
@@ -438,16 +450,21 @@ export class ScanRepository {
           AND lease_expires_at > NOW();
       `;
       if (updatedCount === 0) return false;
+      const scanMeta = typeof (tx as { scan?: { findFirst?: Function } }).scan?.findFirst === "function"
+        ? await tx.scan.findFirst({ where: { id: lease.scanId, tenantId: lease.tenantId } }) as { organizationId?: string | null } | null
+        : null;
+      const scanOrganizationId = scanMeta?.organizationId ?? null;
       await tx.auditEvent.create({
         data: {
           tenantId: lease.tenantId,
+          ...(scanOrganizationId ? { organizationId: scanOrganizationId } : {}),
           projectId: lease.projectId,
           actorId,
           action: "SCAN_FAILED",
           resourceType: "scan",
           resourceId: lease.scanId,
           metadataJson: { error: errorMessage } as Prisma.InputJsonValue
-        }
+        } as Prisma.AuditEventUncheckedCreateInput
       });
       return true;
     });

@@ -1,11 +1,12 @@
 import type { AuthenticatedRouteContext, AuthenticatedRouteExtension } from "../../../phase-06/src/api/server.js";
 import { IdentityResolutionError, type IdentityResolver } from "../identity/identity-resolver.js";
-import type { VerifiedExternalIdentity } from "../identity/external-identity.js";
+import { resolveAuthenticatedExternalIdentity, type VerifiedExternalIdentity } from "../identity/external-identity.js";
 import { PrismaOrganizationAuthorizationService } from "../organizations/authorization-service.js";
 import { GitHubConnectIntentError, GitHubConnectIntentService } from "../github/connect-intent.js";
 
 export interface GitHubConnectIntentRouteOptions {
   expectedIssuer: string;
+  acceptedIssuers?: ReadonlySet<string>;
   allowFirstUseProvisioning: boolean;
 }
 
@@ -41,10 +42,11 @@ export class GitHubConnectIntentApiRoutes implements AuthenticatedRouteExtension
         return true;
       }
 
-      const principal: VerifiedExternalIdentity = {
-        issuer: this.options.expectedIssuer,
-        subject: context.identity.userId
-      };
+      const principal: VerifiedExternalIdentity = resolveAuthenticatedExternalIdentity(
+        context.identity,
+        this.options.expectedIssuer,
+        this.options.acceptedIssuers
+      );
       const identity = await this.identities.resolve(principal, this.options.allowFirstUseProvisioning);
       const authorized = await this.authorization.authorize(identity.id, organizationId, "organization:integrations:manage");
       if (!authorized) {

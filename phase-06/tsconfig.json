@@ -18,6 +18,7 @@
     "../phase-01/demo-service/src/gap-engine.ts",
     "../phase-01/demo-service/src/inspectors.ts",
     "../phase-01/demo-service/src/evaluation.ts",
-    "../phase-01/demo-service/src/prometheus-evidence.ts"
+    "../phase-01/demo-service/src/prometheus-evidence.ts",
+    "../phase-01/demo-service/src/telemetry-network-policy.ts"
   ]
 }

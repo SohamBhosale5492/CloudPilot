@@ -3,6 +3,7 @@ import type { RemediationLease } from "../jobs/remediation-repo.js";
 import { hasOrganizationPermission } from "../organizations/permissions.js";
 import { verifyPlanSnapshotIntegrity } from "../api/remediation-proposal-repo.js";
 import { verifyExecutionArtifact, type RemediationExecutionArtifact } from "./execution-artifact.js";
+import { remediationBranchName, replacementReview } from "./remediation-attempt-identity.js";
 import {
   lockActiveBindingInstallation,
   lockActiveMember,
@@ -34,6 +35,7 @@ export interface TrustedClaimExecutionContext {
   readonly repositoryName: string;
   readonly baseRef: string;
   readonly baseCommitSha: string;
+  readonly predecessorBranch?: string;
   readonly artifactHash: string;
   readonly filePath: string;
   readonly operation: "create" | "update";
@@ -280,6 +282,8 @@ export class TrustedClaimExecutionContextService {
     };
     if (!verifyExecutionArtifact(r.executionArtifact, r.executionArtifactHash, artifactScope)) return null;
     const artifact = r.executionArtifact as RemediationExecutionArtifact;
+    const review = replacementReview(r.planSnapshot);
+    if (review && (review.baseRef !== artifact.baseRef || review.baseCommitSha !== artifact.baseCommitSha)) return null;
     const bytes = Buffer.from(artifact.renderedContent, "utf8");
     const leaseExpiry = state.remediation.leaseExpiresAt;
     if (!(leaseExpiry instanceof Date) || !Number.isFinite(leaseExpiry.getTime())) return null;
@@ -296,6 +300,7 @@ export class TrustedClaimExecutionContextService {
       githubRepositoryId: binding.githubRepositoryId.toString(),
       repositoryOwner: binding.ownerLogin, repositoryName: binding.repositoryName,
       baseRef: artifact.baseRef, baseCommitSha: artifact.baseCommitSha, artifactHash: r.executionArtifactHash,
+      ...(review ? { predecessorBranch: remediationBranchName(review.proposalId, review.artifactHash) } : {}),
       filePath: artifact.filePath, operation: artifact.operation, mode: artifact.renderedMode,
       originalContentBase64: artifact.originalContentBase64,
       originalBlobSha: artifact.originalBlobSha, originalContentSha256: artifact.originalContentSha256,

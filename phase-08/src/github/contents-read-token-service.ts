@@ -92,9 +92,9 @@ export class ContentsReadInstallationTokenService {
     for (const key of this.cache.keys()) if (key.startsWith(`${installationId}:`)) this.cache.delete(key);
   }
 
-  async token(installationId: string, repositoryId: string): Promise<string> {
+  async token(installationId: string, repositoryId: string, includePullRequests = false): Promise<string> {
     if (!safeId(installationId) || !safeId(repositoryId)) throw new ContentsReadTokenError("invalid_response");
-    const key = `${installationId}:${repositoryId}`;
+    const key = `${installationId}:${repositoryId}${includePullRequests ? ":replacement" : ""}`;
     const currentGeneration = this.generation.get(installationId) ?? 0;
     const now = this.now();
     for (const [cachedKey, cached] of this.cache) if (cached.expiresAt <= now + REFRESH_MARGIN_MS) this.cache.delete(cachedKey);
@@ -107,7 +107,7 @@ export class ContentsReadInstallationTokenService {
     const pending = this.inFlight.get(key);
     if (pending?.generation === currentGeneration) return (await pending.promise).value;
 
-    const task = this.mint(installationId, repositoryId).then((result) => {
+    const task = this.mint(installationId, repositoryId, includePullRequests).then((result) => {
       if ((this.generation.get(installationId) ?? 0) !== currentGeneration) throw new ContentsReadTokenError("invalid_response");
       const currentTime = this.now();
       if (result.expiresAt <= currentTime + REFRESH_MARGIN_MS) throw new ContentsReadTokenError("invalid_response");
@@ -121,7 +121,7 @@ export class ContentsReadInstallationTokenService {
     return (await task).value;
   }
 
-  private async mint(installationId: string, repositoryId: string): Promise<CachedToken> {
+  private async mint(installationId: string, repositoryId: string, includePullRequests: boolean): Promise<CachedToken> {
     let credentials;
     try { credentials = await this.credentials.getAppAuthenticationCredentials(); }
     catch { throw new ContentsReadTokenError("credentials_unavailable"); }
@@ -133,7 +133,9 @@ export class ContentsReadInstallationTokenService {
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
     try {
       // GitHub accepts JSON integer IDs. Keep the persisted decimal ID exact; Number() can round BIGINT values.
-      const body = `{"repository_ids":[${repositoryId}],"permissions":{"contents":"read","metadata":"read"}}`;
+      const permissionsRequest = includePullRequests
+        ? { ...CONTENTS_READ_TOKEN_PERMISSIONS, pull_requests: "read" } : CONTENTS_READ_TOKEN_PERMISSIONS;
+      const body = `{"repository_ids":[${repositoryId}],"permissions":${JSON.stringify(permissionsRequest)}}`;
       let response: Response;
       try {
         response = await this.fetcher(`${API}/app/installations/${installationId}/access_tokens`, {
@@ -156,7 +158,8 @@ export class ContentsReadInstallationTokenService {
       if (typeof value.token !== "string" || !value.token || value.token.trim() !== value.token || value.token.length > 4096 || /[\u0000-\u001f\u007f]/.test(value.token) ||
           !Number.isFinite(expiry) || expiry <= this.now() + REFRESH_MARGIN_MS || expiry > this.now() + TOKEN_TTL_MS + 60_000 ||
           !permissions || typeof permissions !== "object" || Array.isArray(permissions) ||
-          Object.keys(permissions).length !== 2 ||
+          Object.keys(permissions).length !== Object.keys(permissionsRequest).length ||
+          (includePullRequests && (permissions as Record<string, unknown>).pull_requests !== "read") ||
           (permissions as Record<string, unknown>).contents !== "read" ||
           (permissions as Record<string, unknown>).metadata !== "read" ||
           !Array.isArray(value.repositories) || value.repositories.length !== 1 ||

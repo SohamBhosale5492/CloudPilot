@@ -38,8 +38,10 @@ import {
 import {
   buildIdempotencyKey,
   isRemediationSupported,
+  planRemediation,
   FindingSummary,
   MalformedYamlError,
+  UnsupportedFindingError,
   UnsupportedYamlStructureError
 } from "../remediation/planner.js";
 import { RemediationRepository, Remediation } from "../db/remediation-repo.js";
@@ -196,6 +198,20 @@ export class RemediationOrchestrator {
         skipped: true,
         skipReason: `Signal '${finding.signal}' with outcome '${finding.outcome}' is not supported for remediation.`
       };
+    }
+
+    try {
+      planRemediation(finding);
+    } catch (err) {
+      if (err instanceof UnsupportedFindingError) {
+        return {
+          remediationId: "",
+          status: "skipped",
+          skipped: true,
+          skipReason: err.message
+        };
+      }
+      throw err;
     }
 
     const idempotencyKey = buildIdempotencyKey(tenantId, findingId, finding.ruleId, finding.ruleVersion);

@@ -20,7 +20,9 @@ const DECIMAL_ID = /^[1-9]\d{0,18}$/;
 const ALLOWED_ARTIFACT_PATHS = new Set([
   "config/observability/metrics.yaml",
   "config/observability/health-checks.yaml",
-  "config/observability/alert-rules.yaml"
+  "config/observability/alert-rules.yaml",
+  "config/observability/logging.yaml",
+  "config/observability/tracing.yaml"
 ]);
 const SAFE_OWNER = /^[A-Za-z0-9_-]{1,100}$/;
 const SAFE_REPOSITORY = /^[A-Za-z0-9_.-]{1,100}$/;
@@ -475,12 +477,13 @@ export class ArtifactOnlyGitHubClient {
   }
 
   /** One bounded page only; callers fail closed if the page is full. */
-  async listPullRequestsForHead(repository: GitHubRepositoryIdentity, headBranch: string, baseBranch: string,
+  async listPullRequestsForHead(repository: GitHubRepositoryIdentity, headBranch: string, baseBranch: string | null,
     signal?: AbortSignal): Promise<readonly GitHubPullRequest[]> {
     this.assertRepository(repository);
     this.assertPermission("pull_requests", "write");
-    if (!validBranch(headBranch) || !validBranch(baseBranch)) throw new ArtifactGitHubClientError("invalid_input");
-    const query = `?head=${encodeURIComponent(`${repository.owner}:${headBranch}`)}&base=${encodeURIComponent(baseBranch)}&state=all&per_page=100`;
+    if (!validBranch(headBranch) || (baseBranch !== null && !validBranch(baseBranch))) throw new ArtifactGitHubClientError("invalid_input");
+    const base = baseBranch === null ? "" : `&base=${encodeURIComponent(baseBranch)}`;
+    const query = `?head=${encodeURIComponent(`${repository.owner}:${headBranch}`)}${base}&state=all&per_page=100`;
     const response = await this.requestJson("GET", `${this.repoPath(repository)}/pulls${query}`, undefined, signal);
     if (!Array.isArray(response.value) || response.value.length > 100 || response.value.length === 100) {
       throw new ArtifactGitHubClientError("invalid_response");

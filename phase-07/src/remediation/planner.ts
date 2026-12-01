@@ -114,7 +114,8 @@ export function patchObservabilityYaml(
   itemKey: string,
   itemValue: string,
   comment?: string,
-  extraFields?: Record<string, unknown>
+  extraFields?: Record<string, unknown>,
+  dedupeKeys?: readonly string[]
 ): string {
   const trimmed = content.trim();
   const doc = trimmed.length === 0 ? new YAML.Document({}) : YAML.parseDocument(content);
@@ -155,12 +156,26 @@ export function patchObservabilityYaml(
     ? Object.entries(extraFields).filter(([, value]) => value !== undefined)
     : [];
 
+  const targetPayload: Record<string, unknown> = { [itemKey]: itemValue };
+  for (const [key, value] of normalizedExtraEntries) {
+    targetPayload[key] = value;
+  }
+
   // Check for duplicate requirement
   for (const item of seq.items) {
     const json = item && typeof (item as any).toJSON === "function" ? (item as any).toJSON() : item;
-    if (json && typeof json === "object" && json[itemKey] === itemValue) {
+    if (!json || typeof json !== "object") continue;
+    const record = json as Record<string, unknown>;
+    if (dedupeKeys && dedupeKeys.length > 0) {
+      const keyMatches = dedupeKeys.every(
+        (key) => JSON.stringify(record[key] ?? null) === JSON.stringify(targetPayload[key] ?? null)
+      );
+      if (keyMatches) {
+        return content;
+      }
+    } else if (record[itemKey] === itemValue) {
       const extraMatches = normalizedExtraEntries.every(
-        ([key, value]) => JSON.stringify((json as Record<string, unknown>)[key] ?? null) === JSON.stringify(value ?? null)
+        ([key, value]) => JSON.stringify(record[key] ?? null) === JSON.stringify(value ?? null)
       );
       if (extraMatches) {
         return content;
@@ -602,9 +617,84 @@ function buildMetricPatch(finding: FindingSummary): RemediationPatch {
         "name",
         metricName,
         `cloudpilot:remediated:${finding.ruleId}`,
-        labels ? { labels } : undefined
+        labels ? { service: labels.service, route: labels.route, ...(labels.method ? { method: labels.method } : {}), labels } : undefined
       );
     }
+  };
+}
+
+const DEFAULT_HEALTH_CHECK_INTERVAL_SECONDS = 30;
+
+interface ResolvedHealthTarget {
+  service: string;
+  endpoint?: string;
+  intervalSeconds?: number;
+}
+
+function resolveHealthCheckTarget(finding: FindingSummary): ResolvedHealthTarget {
+  const services = new Set<string>();
+  const endpoints = new Set<string>();
+  const intervals = new Set<number>();
+
+  const inspectRecord = (obj: unknown) => {
+    if (!obj || typeof obj !== "object" || Array.isArray(obj)) return;
+    const record = obj as Record<string, unknown>;
+    for (const key of SERVICE_LABEL_ALIASES) {
+      if (!Object.prototype.hasOwnProperty.call(record, key) || record[key] === undefined || record[key] === null) continue;
+      if (!isValidServiceName(record[key])) {
+        throw new UnsupportedFindingError(finding.ruleId, finding.signal);
+      }
+      services.add(record[key]);
+    }
+    if (record.endpoint !== undefined && record.endpoint !== null) {
+      if (!isValidRoute(record.endpoint)) {
+        throw new UnsupportedFindingError(finding.ruleId, finding.signal);
+      }
+      endpoints.add(record.endpoint);
+    }
+    const rawInterval = record.interval_seconds !== undefined ? record.interval_seconds : record.intervalSeconds;
+    if (rawInterval !== undefined && rawInterval !== null) {
+      if (typeof rawInterval !== "number" || !Number.isSafeInteger(rawInterval) || rawInterval < 1 || rawInterval > 86_400) {
+        throw new UnsupportedFindingError(finding.ruleId, finding.signal);
+      }
+      intervals.add(rawInterval);
+    }
+  };
+
+  if (finding.evidenceJson !== undefined && finding.evidenceJson !== null) {
+    if (typeof finding.evidenceJson !== "object" || Array.isArray(finding.evidenceJson)) {
+      throw new UnsupportedFindingError(finding.ruleId, finding.signal);
+    }
+    const root = finding.evidenceJson as Record<string, unknown>;
+    inspectRecord(root);
+    inspectRecord(root.requirement);
+    if (root.evidence && typeof root.evidence === "object" && !Array.isArray(root.evidence)) {
+      const ev = root.evidence as Record<string, unknown>;
+      inspectRecord(ev);
+      inspectRecord(ev.data);
+    }
+    inspectRecord(root.data);
+  }
+
+  if (services.size > 1 || endpoints.size > 1 || intervals.size > 1) {
+    throw new UnsupportedFindingError(finding.ruleId, finding.signal);
+  }
+
+  let endpoint = [...endpoints][0];
+  if (!endpoint) {
+    const expectedMatch = finding.expected.match(/HTTP\s+health\s+endpoint\s+(\/[a-zA-Z0-9._\-\/:{}]*)/i);
+    if (expectedMatch && expectedMatch[1] && isValidRoute(expectedMatch[1])) {
+      endpoint = expectedMatch[1];
+    }
+  }
+
+  const service = [...services][0] ?? finding.requirementId.replace(/[^a-zA-Z0-9_\-]/g, "-").toLowerCase();
+  const intervalSeconds = endpoint ? ([...intervals][0] ?? DEFAULT_HEALTH_CHECK_INTERVAL_SECONDS) : undefined;
+
+  return {
+    service,
+    ...(endpoint ? { endpoint } : {}),
+    ...(intervalSeconds !== undefined ? { intervalSeconds } : {})
   };
 }
 
@@ -612,7 +702,13 @@ function buildHealthPatch(finding: FindingSummary): RemediationPatch {
   const filePath = "config/observability/health-checks.yaml";
   assertSafePatchPath(filePath);
 
-  const svcName = finding.requirementId.replace(/[^a-zA-Z0-9_\-]/g, "-").toLowerCase();
+  const target = resolveHealthCheckTarget(finding);
+  const svcName = target.service;
+  const endpointSuffix = target.endpoint ? ` '${target.endpoint}'` : "";
+  const extraFields = target.endpoint
+    ? { endpoint: target.endpoint, interval_seconds: target.intervalSeconds ?? DEFAULT_HEALTH_CHECK_INTERVAL_SECONDS }
+    : undefined;
+  const dedupeKeys = target.endpoint ? (["service", "endpoint"] as const) : (["service"] as const);
 
   return {
     plannerVersion: "phase07-planner-v1",
@@ -623,7 +719,7 @@ function buildHealthPatch(finding: FindingSummary): RemediationPatch {
       "health_checks: []",
       ""
     ].join("\n"),
-    prTitle: `fix(observability): add missing health check for '${svcName}'`,
+    prTitle: `fix(observability): add missing health check${endpointSuffix} for '${svcName}'`,
     prBody: [
       `## CloudPilot Remediation`,
       ``,
@@ -648,15 +744,17 @@ function buildHealthPatch(finding: FindingSummary): RemediationPatch {
       `---`,
       `*Generated deterministically by CloudPilot Gap Engine. Do not merge without human review.*`
     ].join("\n"),
-    commitMessage: `fix(health): add health check for ${svcName} — ${finding.requirementId}`,
-    summary: `Add health check for '${svcName}'`,
+    commitMessage: `fix(health): add${target.endpoint ? ` ${target.endpoint}` : ""} health check for ${svcName} — ${finding.requirementId}`,
+    summary: `Add${endpointSuffix} health check for '${svcName}'`,
     applyPatch(content: string): string {
       return patchObservabilityYaml(
         content,
         "health_checks",
         "service",
         svcName,
-        `cloudpilot:remediated:${finding.ruleId}`
+        `cloudpilot:remediated:${finding.ruleId}`,
+        extraFields,
+        dedupeKeys
       );
     }
   };
@@ -982,9 +1080,20 @@ export function patchTracingYaml(
 
   const hasTraceContext = Array.isArray(currentProps) && currentProps.includes("tracecontext");
   const hasBaggage = Array.isArray(currentProps) && currentProps.includes("baggage");
-  if (currentEnabled === true && hasTraceContext && hasBaggage && trimmed.length > 0) {
+  const servicesNode = rootMap.get("services", true);
+  if (servicesNode !== undefined && !YAML.isMap(servicesNode)) {
+    throw new UnsupportedYamlStructureError("Property 'services' must be a YAML mapping.");
+  }
+  const serviceNode = YAML.isMap(servicesNode) ? servicesNode.get(serviceName, true) : undefined;
+  if (serviceNode !== undefined && !YAML.isMap(serviceNode)) {
+    throw new UnsupportedYamlStructureError("Tracing service configuration must be a YAML mapping.");
+  }
+  const serviceDisabled = YAML.isMap(serviceNode) && serviceNode.get("enabled") === false;
+  if (currentEnabled === true && hasTraceContext && hasBaggage && !serviceDisabled && trimmed.length > 0) {
     return content;
   }
+
+  if (serviceDisabled && YAML.isMap(serviceNode)) serviceNode.set("enabled", true);
 
   tracingMap.set("enabled", true);
   if (!tracingMap.has("service_name")) {
@@ -1057,13 +1166,364 @@ function buildTracePatch(finding: FindingSummary): RemediationPatch {
   };
 }
 
+function isValidLogFieldName(value: unknown): value is string {
+  return typeof value === "string" && /^[a-zA-Z_][a-zA-Z0-9_]{0,63}$/.test(value);
+}
+
+function isValidLogServiceLabel(value: unknown): value is string {
+  return typeof value === "string" && /^[a-zA-Z_][a-zA-Z0-9_]{0,63}$/.test(value);
+}
+
+export interface ResolvedLogTarget {
+  service: string;
+  requiredFields: string[];
+  serviceLabel?: string;
+}
+
+export function validateLoggingConfigYaml(content: string): void {
+  const doc = YAML.parseDocument(content, { strict: true });
+  if (doc.errors.length > 0) {
+    throw new MalformedYamlError(`Malformed YAML document: ${doc.errors[0].message}`);
+  }
+  const parsed = doc.toJSON() as unknown;
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new UnsupportedYamlStructureError("Logging config root must be a YAML mapping.");
+  }
+  const root = parsed as Record<string, unknown>;
+  const logging = root.logging;
+  if (!logging || typeof logging !== "object" || Array.isArray(logging)) {
+    throw new UnsupportedYamlStructureError("Property 'logging' must be a YAML mapping.");
+  }
+  const loggingRecord = logging as Record<string, unknown>;
+  if (loggingRecord.format !== "json") {
+    throw new UnsupportedYamlStructureError("Property 'logging.format' must be 'json'.");
+  }
+  if (loggingRecord.service_label !== undefined && !isValidLogServiceLabel(loggingRecord.service_label)) {
+    throw new UnsupportedYamlStructureError("Property 'logging.service_label' must be a valid label name.");
+  }
+  if (loggingRecord.required_fields !== undefined) {
+    if (!Array.isArray(loggingRecord.required_fields) || !loggingRecord.required_fields.every(isValidLogFieldName)) {
+      throw new UnsupportedYamlStructureError("Property 'logging.required_fields' must be a sequence of valid field names.");
+    }
+  }
+  const services = root.services;
+  if (!services || typeof services !== "object" || Array.isArray(services)) {
+    throw new UnsupportedYamlStructureError("Property 'services' must be a YAML mapping.");
+  }
+  for (const [svc, svcConfig] of Object.entries(services as Record<string, unknown>)) {
+    if (!isValidServiceName(svc)) {
+      throw new UnsupportedYamlStructureError(`Invalid service name '${svc}' in logging.yaml.`);
+    }
+    if (!svcConfig || typeof svcConfig !== "object" || Array.isArray(svcConfig)) {
+      throw new UnsupportedYamlStructureError(`Logging configuration for service '${svc}' must be a YAML mapping.`);
+    }
+    const cfg = svcConfig as Record<string, unknown>;
+    if (cfg.enabled !== undefined && typeof cfg.enabled !== "boolean") {
+      throw new UnsupportedYamlStructureError(`Property 'services.${svc}.enabled' must be a boolean.`);
+    }
+    if (cfg.structured_json !== undefined && typeof cfg.structured_json !== "boolean") {
+      throw new UnsupportedYamlStructureError(`Property 'services.${svc}.structured_json' must be a boolean.`);
+    }
+    if (cfg.required_fields !== undefined) {
+      if (!Array.isArray(cfg.required_fields) || !cfg.required_fields.every(isValidLogFieldName)) {
+        throw new UnsupportedYamlStructureError(`Property 'services.${svc}.required_fields' must be a sequence of valid field names.`);
+      }
+    }
+  }
+}
+
+export function patchLoggingYaml(
+  content: string,
+  serviceName: string,
+  requiredFields: readonly string[],
+  serviceLabel?: string
+): string {
+  if (!isValidServiceName(serviceName)) {
+    throw new UnsupportedYamlStructureError(`Invalid logging service name '${serviceName}'.`);
+  }
+  const normalizedFields: string[] = [];
+  for (const field of requiredFields) {
+    if (!isValidLogFieldName(field)) {
+      throw new UnsupportedYamlStructureError(`Invalid structured log field '${String(field)}'.`);
+    }
+    if (!normalizedFields.includes(field)) {
+      normalizedFields.push(field);
+    }
+  }
+  if (normalizedFields.length === 0 || normalizedFields.length > 20) {
+    throw new UnsupportedYamlStructureError("Logging patch requires between 1 and 20 valid required_fields.");
+  }
+  if (serviceLabel !== undefined && !isValidLogServiceLabel(serviceLabel)) {
+    throw new UnsupportedYamlStructureError(`Invalid logging service_label '${serviceLabel}'.`);
+  }
+
+  const trimmed = content.trim();
+  const doc = trimmed.length === 0
+    ? new YAML.Document({
+        logging: {
+          format: "json",
+          ...(serviceLabel ? { service_label: serviceLabel } : { service_label: "service_name" }),
+          required_fields: ["timestamp", "level", "service", "message"]
+        },
+        services: {
+          [serviceName]: {
+            enabled: true,
+            structured_json: true,
+            required_fields: normalizedFields
+          }
+        }
+      })
+    : YAML.parseDocument(content, { strict: true });
+
+  if (doc.errors.length > 0) {
+    throw new MalformedYamlError(`Malformed YAML document: ${doc.errors[0].message}`);
+  }
+  if (!doc.contents) {
+    doc.contents = doc.createNode({
+      logging: {
+        format: "json",
+        ...(serviceLabel ? { service_label: serviceLabel } : { service_label: "service_name" }),
+        required_fields: ["timestamp", "level", "service", "message"]
+      },
+      services: {
+        [serviceName]: {
+          enabled: true,
+          structured_json: true,
+          required_fields: normalizedFields
+        }
+      }
+    });
+  }
+  if (!YAML.isMap(doc.contents)) {
+    throw new UnsupportedYamlStructureError("Logging config root must be a YAML mapping.");
+  }
+
+  const rootMap = doc.contents as YAML.YAMLMap;
+  let loggingNode: unknown = rootMap.get("logging", true);
+  if (loggingNode === undefined || loggingNode === null) {
+    loggingNode = doc.createNode({ format: "json" });
+    rootMap.set("logging", loggingNode);
+  }
+  if (!YAML.isMap(loggingNode)) {
+    throw new UnsupportedYamlStructureError("Property 'logging' must be a YAML mapping.");
+  }
+  const loggingMap = loggingNode as YAML.YAMLMap;
+
+  let servicesNode: unknown = rootMap.get("services", true);
+  if (servicesNode === undefined || servicesNode === null) {
+    servicesNode = doc.createNode({});
+    rootMap.set("services", servicesNode);
+  }
+  if (!YAML.isMap(servicesNode)) {
+    throw new UnsupportedYamlStructureError("Property 'services' must be a YAML mapping.");
+  }
+  const servicesMap = servicesNode as YAML.YAMLMap;
+
+  let serviceNode: unknown = servicesMap.get(serviceName, true);
+  if (serviceNode === undefined || serviceNode === null) {
+    serviceNode = doc.createNode({
+      enabled: true,
+      structured_json: true,
+      required_fields: []
+    });
+    servicesMap.set(serviceName, serviceNode);
+  }
+  if (!YAML.isMap(serviceNode)) {
+    throw new UnsupportedYamlStructureError(`Logging configuration for service '${serviceName}' must be a YAML mapping.`);
+  }
+  const serviceMap = serviceNode as YAML.YAMLMap;
+
+  const existingFieldsNode = serviceMap.get("required_fields", true);
+  if (existingFieldsNode !== undefined && existingFieldsNode !== null && !YAML.isSeq(existingFieldsNode)) {
+    throw new UnsupportedYamlStructureError(`Property 'services.${serviceName}.required_fields' must be a sequence.`);
+  }
+  const existingFieldsRaw = existingFieldsNode && YAML.isSeq(existingFieldsNode)
+    ? (existingFieldsNode.toJSON() as unknown[])
+    : [];
+  if (!existingFieldsRaw.every(isValidLogFieldName)) {
+    throw new UnsupportedYamlStructureError(`Property 'services.${serviceName}.required_fields' must contain only valid field names.`);
+  }
+  const existingFields = existingFieldsRaw as string[];
+  const missingFields = normalizedFields.filter((f) => !existingFields.includes(f));
+
+  const formatOk = loggingMap.get("format") === "json";
+  const enabledOk = serviceMap.get("enabled") === true;
+  const jsonOk = serviceMap.get("structured_json") === true;
+
+  if (trimmed.length > 0 && formatOk && enabledOk && jsonOk && missingFields.length === 0 && existingFieldsNode !== undefined) {
+    validateLoggingConfigYaml(content);
+    return content;
+  }
+
+  loggingMap.set("format", "json");
+  if (!loggingMap.has("service_label") && serviceLabel) {
+    loggingMap.set("service_label", serviceLabel);
+  }
+
+  serviceMap.set("enabled", true);
+  serviceMap.set("structured_json", true);
+  const mergedFields = [...existingFields, ...missingFields];
+  serviceMap.set("required_fields", doc.createNode(mergedFields));
+
+  const output = doc.toString({ indent: 2 });
+  validateLoggingConfigYaml(output);
+  return output;
+}
+
+export function resolveLogTarget(finding: FindingSummary): ResolvedLogTarget {
+  const services = new Set<string>();
+  const fields: string[] = [];
+  const serviceLabels = new Set<string>();
+
+  const addField = (value: unknown) => {
+    if (!isValidLogFieldName(value)) {
+      throw new UnsupportedFindingError(finding.ruleId, finding.signal);
+    }
+    if (!fields.includes(value)) {
+      fields.push(value);
+    }
+  };
+
+  const inspectRecord = (obj: unknown) => {
+    if (!obj || typeof obj !== "object" || Array.isArray(obj)) return;
+    const record = obj as Record<string, unknown>;
+    for (const key of SERVICE_LABEL_ALIASES) {
+      if (!Object.prototype.hasOwnProperty.call(record, key) || record[key] === undefined || record[key] === null) continue;
+      if (!isValidServiceName(record[key])) {
+        throw new UnsupportedFindingError(finding.ruleId, finding.signal);
+      }
+      services.add(record[key]);
+    }
+    if (record.logServiceLabel !== undefined && record.logServiceLabel !== null) {
+      if (!isValidLogServiceLabel(record.logServiceLabel)) {
+        throw new UnsupportedFindingError(finding.ruleId, finding.signal);
+      }
+      serviceLabels.add(record.logServiceLabel);
+    }
+    if (record.serviceLabel !== undefined && record.serviceLabel !== null) {
+      if (!isValidLogServiceLabel(record.serviceLabel)) {
+        throw new UnsupportedFindingError(finding.ruleId, finding.signal);
+      }
+      serviceLabels.add(record.serviceLabel);
+    }
+    if (record.fields !== undefined && record.fields !== null) {
+      if (!Array.isArray(record.fields)) {
+        throw new UnsupportedFindingError(finding.ruleId, finding.signal);
+      }
+      for (const item of record.fields) addField(item);
+    }
+    if (record.missingFields !== undefined && record.missingFields !== null) {
+      if (!Array.isArray(record.missingFields)) {
+        throw new UnsupportedFindingError(finding.ruleId, finding.signal);
+      }
+      for (const item of record.missingFields) addField(item);
+    }
+  };
+
+  if (finding.evidenceJson !== undefined && finding.evidenceJson !== null) {
+    if (typeof finding.evidenceJson !== "object" || Array.isArray(finding.evidenceJson)) {
+      throw new UnsupportedFindingError(finding.ruleId, finding.signal);
+    }
+    const root = finding.evidenceJson as Record<string, unknown>;
+    inspectRecord(root);
+    inspectRecord(root.requirement);
+    if (root.evidence && typeof root.evidence === "object" && !Array.isArray(root.evidence)) {
+      const ev = root.evidence as Record<string, unknown>;
+      inspectRecord(ev);
+      inspectRecord(ev.data);
+    }
+    inspectRecord(root.data);
+  }
+
+  if (services.size !== 1 || serviceLabels.size > 1) {
+    throw new UnsupportedFindingError(finding.ruleId, finding.signal);
+  }
+
+  if (fields.length === 0 && typeof finding.expected === "string") {
+    const match = finding.expected.match(/required\s+fields:\s*([a-zA-Z0-9_,\s]+?)\.?$/i);
+    if (match && match[1]) {
+      const parsedFields = match[1].split(",").map((part) => part.trim()).filter(Boolean);
+      for (const item of parsedFields) addField(item);
+    }
+  }
+
+  if (fields.length === 0 || fields.length > 20) {
+    throw new UnsupportedFindingError(finding.ruleId, finding.signal);
+  }
+
+  return {
+    service: [...services][0]!,
+    requiredFields: fields,
+    ...(serviceLabels.size === 1 ? { serviceLabel: [...serviceLabels][0]! } : {})
+  };
+}
+
+function buildLogPatch(finding: FindingSummary): RemediationPatch {
+  const filePath = "config/observability/logging.yaml";
+  assertSafePatchPath(filePath);
+  const target = resolveLogTarget(finding);
+  const fieldsSummary = target.requiredFields.join(", ");
+  const initialLabel = target.serviceLabel ?? "service_name";
+
+  return {
+    plannerVersion: "phase07-planner-v1",
+    filePath,
+    initialFileContent: [
+      "# CloudPilot Observability — Structured Logging",
+      "# cloudpilot:logging",
+      "logging:",
+      "  format: json",
+      `  service_label: ${initialLabel}`,
+      "  required_fields:",
+      "    - timestamp",
+      "    - level",
+      "    - service",
+      "    - message",
+      "services: {}",
+      ""
+    ].join("\n"),
+    prTitle: `fix(observability): configure structured JSON logging fields for '${target.service}'`,
+    prBody: [
+      `## CloudPilot Remediation`,
+      ``,
+      `**Finding:** \`${finding.requirementId}\` (rule \`${finding.ruleId}\` v${finding.ruleVersion})`,
+      `**Signal:** log`,
+      `**Gap:** ${finding.reason}`,
+      ``,
+      `### Expected`,
+      `\`\`\``,
+      finding.expected,
+      `\`\`\``,
+      ``,
+      `### Observed`,
+      `\`\`\``,
+      finding.observed,
+      `\`\`\``,
+      ``,
+      `### Change`,
+      `Updates configuration-gated structured JSON logging for \`${target.service}\` in \`config/observability/logging.yaml\` to ensure required fields (${fieldsSummary}) are declared.`,
+      ``,
+      `> Note: CloudPilot only remediates supported configuration-gated structured logging declarations in \`config/observability/logging.yaml\` and does not perform arbitrary application logging code edits.`,
+      ``,
+      `---`,
+      `*Generated deterministically by CloudPilot Gap Engine. Do not merge without human review.*`
+    ].join("\n"),
+    commitMessage: `fix(logging): declare structured log fields for ${target.service} — ${finding.requirementId}`,
+    summary: `Configure structured JSON logging fields (${fieldsSummary}) for '${target.service}' in logging.yaml`,
+    applyPatch(content: string): string {
+      return patchLoggingYaml(content, target.service, target.requiredFields, target.serviceLabel);
+    }
+  };
+}
+
 // ── Signal dispatch ───────────────────────────────────────────────────────────
 
 const SIGNAL_BUILDERS: Record<string, (f: FindingSummary) => RemediationPatch> = {
   metric: buildMetricPatch,
   health: buildHealthPatch,
   alert:  buildAlertPatch,
-  trace:  buildTracePatch
+  trace:  buildTracePatch,
+  log:    buildLogPatch
 };
 
 /**

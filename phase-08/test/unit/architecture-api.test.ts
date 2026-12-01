@@ -6,6 +6,8 @@ import type { AuthenticatedRouteContext } from "../../../phase-06/src/api/server
 import type { ArchitectureDiscoveryResult } from "../../../phase-01/demo-service/src/architecture-discovery.js";
 import { analyzeNodeExpressSource, type SourceObservabilityAnalysis } from "../../../phase-01/demo-service/src/source-observability-analysis.js";
 import { ArchitectureApiRoutes, LocalManifestArchitectureDiscovery, PrismaArchitectureProjectStore, type ArchitectureDiscoveryService, type ArchitectureProjectStore } from "../../src/api/architecture-api.js";
+import { HOSTED_SAAS_POLICY, createTrustedLocalPolicy } from "../../../phase-01/demo-service/src/telemetry-network-policy.js";
+import { GitHubOnboardingError, type GitHubOnboardingDiscoveryResponse, type GitHubProjectOnboardingReader } from "../../src/github/repository-onboarding-reader.js";
 
 function identity(role: "admin" | "operator" | "viewer" = "admin", tenantId = "tenant-a"): AuthenticatedIdentity {
   return { userId: "user-1", tenantId, roles: [role] };
@@ -131,20 +133,27 @@ test("model save requires explicit valid requirements and remains tenant scoped"
   assert.equal((projects.saves[0] as unknown[])[0], "tenant-a");
 });
 
-test("telemetry target route validates supported config, scopes by tenant, and saves explicitly", async () => {
-  const projects = new FakeProjects(); const routes = new ArchitectureApiRoutes(projects);
+test("telemetry target route validates supported config, enforces deployment network policy, scopes by tenant, and saves explicitly", async () => {
+  const projects = new FakeProjects();
+  const saasRoutes = new ArchitectureApiRoutes(projects, undefined, undefined, undefined, undefined, HOSTED_SAAS_POLICY);
+  const localRoutes = new ArchitectureApiRoutes(projects, undefined, undefined, undefined, undefined, createTrustedLocalPolicy(["http://127.0.0.1:9090"]));
   const targetConfig = {
     prometheusBaseUrl: "http://127.0.0.1:9090",
     metricConfigs: { requests: { serviceName: "demo-service", route: "/api/demo", method: "GET", minimumCount: 1, maxEvidenceAgeMs: 60_000 } }
   };
+  const blockedInSaas = request("PUT", "/api/v1/projects/p1/target-config", identity("admin"), { targetConfig });
+  await saasRoutes.handle(blockedInSaas.context);
+  assert.equal(blockedInSaas.response.status, 400);
+  assert.equal(projects.targetSaves.length, 0);
+
   const valid = request("PUT", "/api/v1/projects/p1/target-config", identity("admin"), { targetConfig });
-  await routes.handle(valid.context);
+  await localRoutes.handle(valid.context);
   assert.equal(valid.response.status, 200);
   assert.equal(projects.targetSaves.length, 1);
   assert.equal((projects.targetSaves[0] as unknown[])[0], "tenant-a");
 
   const unsupported = request("PUT", "/api/v1/projects/p1/target-config", identity("admin"), { targetConfig: { unknownBackendUrl: "http://localhost:16686" } });
-  await routes.handle(unsupported.context);
+  await localRoutes.handle(unsupported.context);
   assert.equal(unsupported.response.status, 400);
   assert.equal(projects.targetSaves.length, 1);
 });
@@ -217,4 +226,54 @@ test("source analysis apply commits model, evidence metadata, and audit in one t
   assert.deepEqual(rawCalls[0]!.values.slice(2, 4), ["p1", "tenant-a"]);
   assert.equal(audits.length, 1);
   assert.equal((audits[0] as { data: { action: string } }).data.action, "PROJECT_SOURCE_OBSERVABILITY_ANALYZED");
+});
+
+test("connected GitHub onboarding route enforces RBAC/tenant isolation and returns synthesized recommendations", async () => {
+  const projects = new FakeProjects();
+  const sampleOnboarding: GitHubOnboardingDiscoveryResponse = {
+    status: "success",
+    sourceDigest: "digest-1",
+    repository: { owner: "octo", name: "store", defaultBranch: "main", commitSha: "a".repeat(40), githubRepositoryId: "42" },
+    architecture: { status: "success", model: { schemaVersion: "cloudpilot.architecture.v1", services: [], resources: [] }, diagnostics: [] },
+    sourceAnalysis: {
+      status: "success",
+      sourceDigest: "digest-1",
+      serviceName: "store",
+      routes: [],
+      expectedModel: { schemaVersion: "cloudpilot.expected-observability.v1", serviceId: "store", requirements: [] },
+      metricConfigs: {},
+      evidenceByRequirement: {},
+      findings: [],
+      diagnostics: []
+    },
+    facts: [{ id: "f1", category: "log", summary: "Loki label service", evidence: [] }],
+    recommendations: [],
+    suggestedTargetConfig: { logServiceLabel: "service", metricConfigs: {} },
+    humanInputs: [],
+    diagnostics: []
+  };
+  const reader: GitHubProjectOnboardingReader = {
+    async discoverProject(input) {
+      if (input.projectId === "unbound") throw new GitHubOnboardingError(409, "No active GitHub App repository binding is configured for this project.");
+      return sampleOnboarding;
+    }
+  };
+  const routes = new ArchitectureApiRoutes(projects, undefined, undefined, reader);
+
+  const ok = request("POST", "/api/v1/projects/p1/github-onboarding/discover", identity("admin"), {});
+  assert.equal(await routes.handle(ok.context), true);
+  assert.equal(ok.response.status, 200);
+  assert.equal((ok.response.body as GitHubOnboardingDiscoveryResponse).suggestedTargetConfig.logServiceLabel, "service");
+
+  const viewer = request("POST", "/api/v1/projects/p1/github-onboarding/discover", identity("viewer"), {});
+  await routes.handle(viewer.context);
+  assert.equal(viewer.response.status, 403);
+
+  const foreign = request("POST", "/api/v1/projects/p1/github-onboarding/discover", identity("admin", "tenant-b"), {});
+  await routes.handle(foreign.context);
+  assert.equal(foreign.response.status, 404);
+
+  const unbound = request("POST", "/api/v1/projects/unbound/github-onboarding/discover", identity("admin"), {});
+  await routes.handle(unbound.context);
+  assert.equal(unbound.response.status, 409);
 });

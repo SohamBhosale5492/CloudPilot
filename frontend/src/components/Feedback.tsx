@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import { getErrorMessage } from "../api/client";
 
 export function Loading({ label = "Loading" }: { label?: string }) {
@@ -13,8 +14,8 @@ export function ErrorState({ error, onRetry }: { error: unknown; onRetry?: () =>
   );
 }
 
-export function EmptyState({ title, detail }: { title: string; detail: string }) {
-  return <div className="empty-state"><strong>{title}</strong><p>{detail}</p></div>;
+export function EmptyState({ title, detail, action }: { title: string; detail: string; action?: ReactNode }) {
+  return <div className="empty-state"><strong>{title}</strong><p>{detail}</p>{action && <div className="mt-2">{action}</div>}</div>;
 }
 
 export function NotFoundState({ label }: { label: string }) {

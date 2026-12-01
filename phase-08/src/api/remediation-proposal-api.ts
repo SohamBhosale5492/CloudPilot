@@ -1,8 +1,8 @@
 import type { AuthenticatedRouteContext, AuthenticatedRouteExtension } from "../../../phase-06/src/api/server.js";
-import { hasPermission } from "../../../phase-06/src/rbac/guard.js";
+import { hasRoutePermission } from "../../../phase-06/src/rbac/guard.js";
 import type { IdentityResolver } from "../identity/identity-resolver.js";
 import { IdentityResolutionError } from "../identity/identity-resolver.js";
-import type { VerifiedExternalIdentity } from "../identity/external-identity.js";
+import { resolveAuthenticatedExternalIdentity, type VerifiedExternalIdentity } from "../identity/external-identity.js";
 import { RemediationProposalError, type RemediationProposalStore } from "./remediation-proposal-repo.js";
 import type { RemediationExecutionArtifactPreparationService } from "../remediation/execution-artifact-preparation.js";
 
@@ -12,10 +12,11 @@ function decodePathId(value: string): string | null {
   try { return decodeURIComponent(value); } catch { return null; }
 }
 
-function readPageOptions(context: AuthenticatedRouteContext): { limit: number; cursor?: string } | null {
+function readPageOptions(context: AuthenticatedRouteContext): { limit: number; cursor?: string; includeArchived?: boolean } | null {
   const limits = context.url.searchParams.getAll("limit");
   const cursors = context.url.searchParams.getAll("cursor");
-  if (limits.length > 1 || cursors.length > 1) return null;
+  const includeArchiveds = context.url.searchParams.getAll("includeArchived");
+  if (limits.length > 1 || cursors.length > 1 || includeArchiveds.length > 1) return null;
 
   let limit = 20;
   if (limits.length === 1) {
@@ -29,16 +30,24 @@ function readPageOptions(context: AuthenticatedRouteContext): { limit: number; c
     cursor = cursors[0];
     if (!cursor || !UUID.test(cursor)) return null;
   }
-  return { limit, ...(cursor ? { cursor } : {}) };
+
+  let includeArchived = false;
+  if (includeArchiveds.length === 1) {
+    if (includeArchiveds[0] !== "true" && includeArchiveds[0] !== "false") return null;
+    includeArchived = includeArchiveds[0] === "true";
+  }
+
+  return { limit, ...(cursor ? { cursor } : {}), ...(includeArchived ? { includeArchived: true } : {}) };
 }
 
 export interface RemediationProposalApiOptions {
   expectedIssuer: string;
+  acceptedIssuers?: ReadonlySet<string>;
 }
 
 function sendKnownError(context: AuthenticatedRouteContext, error: unknown): boolean {
   if (error instanceof IdentityResolutionError || error instanceof RemediationProposalError) {
-    context.sendJson(error.statusCode, { error: error.message });
+    context.sendJson(error.statusCode, { error: error.message, ...(error instanceof RemediationProposalError && error.details ? error.details : {}) });
     return true;
   }
   return false;
@@ -61,7 +70,7 @@ export class RemediationProposalApiRoutes implements AuthenticatedRouteExtension
         context.sendJson(400, { error: "Invalid project ID." });
         return true;
       }
-      if (!hasPermission(context.identity, "remediation:read")) {
+      if (!hasRoutePermission(context.identity, "remediation:read", true)) {
         context.sendJson(403, { error: "Forbidden: insufficient permissions." });
         return true;
       }
@@ -77,7 +86,8 @@ export class RemediationProposalApiRoutes implements AuthenticatedRouteExtension
           projectId,
           identityUserId: localUser.id,
           limit: options.limit,
-          cursor: options.cursor
+          cursor: options.cursor,
+          ...(options.includeArchived ? { includeArchived: true } : {})
         });
         context.sendJson(200, {
           items: page.items,
@@ -97,7 +107,7 @@ export class RemediationProposalApiRoutes implements AuthenticatedRouteExtension
         context.sendJson(400, { error: "Invalid project ID." });
         return true;
       }
-      if (!hasPermission(context.identity, "remediation:create")) {
+      if (!hasRoutePermission(context.identity, "remediation:create", true)) {
         context.sendJson(403, { error: "Forbidden: insufficient permissions." });
         return true;
       }
@@ -127,14 +137,14 @@ export class RemediationProposalApiRoutes implements AuthenticatedRouteExtension
       return true;
     }
 
-    const proposal = context.pathname.match(/^\/api\/v1\/remediation-proposals\/([^/]+)(?:\/(approve|reject|prepare-artifact))?$/);
-    if (!proposal || !(context.method === "GET" || (context.method === "POST" && proposal[2]))) return false;
+    const proposal = context.pathname.match(/^\/api\/v1\/remediation-proposals\/([^/]+)(?:\/(approve|reject|prepare-artifact|replacement|cancel|archive|restore))?$/);
+    if (!proposal || !(context.method === "GET" && !proposal[2] || context.method === "POST" && proposal[2])) return false;
     const remediationId = decodePathId(proposal[1]);
     if (!remediationId || !UUID.test(remediationId)) {
       context.sendJson(404, { error: "Remediation proposal not found." });
       return true;
     }
-    if (context.method === "GET" && !hasPermission(context.identity, "remediation:read")) {
+    if (context.method === "GET" && !hasRoutePermission(context.identity, "remediation:read", true)) {
       context.sendJson(403, { error: "Forbidden: insufficient permissions." });
       return true;
     }
@@ -148,12 +158,59 @@ export class RemediationProposalApiRoutes implements AuthenticatedRouteExtension
           identityUserId: localUser.id
         });
         context.sendJson(200, { proposal: result });
+      } else if (proposal[2] === "cancel") {
+        if (!hasRoutePermission(context.identity, "remediation:create", true)) {
+          context.sendJson(403, { error: "Forbidden: insufficient permissions." });
+          return true;
+        }
+        if (!this.proposals.cancel) {
+          context.sendJson(503, { error: "Proposal cancellation is unavailable." });
+          return true;
+        }
+        const localUser = await this.resolveIdentity(context);
+        const result = await this.proposals.cancel({
+          tenantId: context.identity.tenantId,
+          remediationId,
+          identityUserId: localUser.id
+        });
+        context.sendJson(200, result);
+      } else if (proposal[2] === "archive" || proposal[2] === "restore") {
+        if (!hasRoutePermission(context.identity, "remediation:create", true)) {
+          context.sendJson(403, { error: "Forbidden: insufficient permissions." });
+          return true;
+        }
+        if (!this.proposals.setArchived) {
+          context.sendJson(503, { error: "Remediation archival is unavailable." });
+          return true;
+        }
+        const localUser = await this.resolveIdentity(context);
+        const result = await this.proposals.setArchived({
+          tenantId: context.identity.tenantId,
+          remediationId,
+          identityUserId: localUser.id,
+          archived: proposal[2] === "archive"
+        });
+        context.sendJson(200, result);
+      } else if (proposal[2] === "replacement") {
+        if (!hasRoutePermission(context.identity, "remediation:create", true)) {
+          context.sendJson(403, { error: "Forbidden: insufficient permissions." });
+          return true;
+        }
+        if (!this.proposals.createReplacement) {
+          context.sendJson(503, { error: "Remediation replacement is unavailable." });
+          return true;
+        }
+        const localUser = await this.resolveIdentity(context);
+        const result = await this.proposals.createReplacement({
+          tenantId: context.identity.tenantId, remediationId, identityUserId: localUser.id, actorSubject: context.identity.userId
+        });
+        context.sendJson(result.replayed ? 200 : 202, result);
       } else if (proposal[2] === "prepare-artifact") {
         if (!this.artifactPreparation) {
           context.sendJson(503, { error: "Execution artifact preparation is unavailable." });
           return true;
         }
-        if (!hasPermission(context.identity, "remediation:create")) {
+        if (!hasRoutePermission(context.identity, "remediation:create", true)) {
           context.sendJson(403, { error: "Forbidden: insufficient permissions." });
           return true;
         }
@@ -167,7 +224,11 @@ export class RemediationProposalApiRoutes implements AuthenticatedRouteExtension
         const result = await this.artifactPreparation.prepare({
           tenantId: context.identity.tenantId,
           remediationId,
-          identity: { issuer: this.options.expectedIssuer, subject: context.identity.userId }
+          identity: resolveAuthenticatedExternalIdentity(
+            context.identity,
+            this.options.expectedIssuer,
+            this.options.acceptedIssuers
+          )
         });
         context.sendJson(200, { artifactHash: result.artifactHash, replayed: result.replayed });
       } else {
@@ -191,10 +252,11 @@ export class RemediationProposalApiRoutes implements AuthenticatedRouteExtension
   }
 
   private resolveIdentity(context: AuthenticatedRouteContext) {
-    const identity: VerifiedExternalIdentity = {
-      issuer: this.options.expectedIssuer,
-      subject: context.identity.userId
-    };
+    const identity: VerifiedExternalIdentity = resolveAuthenticatedExternalIdentity(
+      context.identity,
+      this.options.expectedIssuer,
+      this.options.acceptedIssuers
+    );
     // Proposal operations never provision identities implicitly.
     return this.identities.resolve(identity, false);
   }

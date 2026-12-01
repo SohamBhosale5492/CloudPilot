@@ -88,7 +88,11 @@ function githubFetcher(options: { repositoryId?: string | number; mode?: string;
     if (url.endsWith(`/git/trees/${configTree}`)) return new Response(JSON.stringify({ tree: [{ path: "observability", mode: "040000", type: "tree", sha: observabilityTree }] }));
     if (url.endsWith(`/git/trees/${observabilityTree}`)) {
       if (options.missing) return new Response(JSON.stringify({ tree: [] }));
-      return new Response(JSON.stringify({ tree: [{ path: "metrics.yaml", mode: options.mode ?? "100644", type: options.type ?? "blob", sha: blobSha }] }));
+      return new Response(JSON.stringify({ tree: [
+        { path: "metrics.yaml", mode: options.mode ?? "100644", type: options.type ?? "blob", sha: blobSha },
+        { path: "logging.yaml", mode: options.mode ?? "100644", type: options.type ?? "blob", sha: blobSha },
+        { path: "tracing.yaml", mode: options.mode ?? "100644", type: options.type ?? "blob", sha: blobSha }
+      ] }));
     }
     if (url.endsWith(`/git/blobs/${blobSha}`)) {
       if (options.malformed) return new Response("{");
@@ -390,5 +394,19 @@ test("GitHub 401, 403, 404, rate-limit and server errors return fixed safe failu
       assert.doesNotMatch(error.message, /raw token|private body/);
       return true;
     });
+  }
+});
+
+test("authorized snapshot reader supports both config/observability/logging.yaml and config/observability/tracing.yaml", async () => {
+  for (const allowedPath of ["config/observability/logging.yaml", "config/observability/tracing.yaml"]) {
+    const h = makeReader();
+    const snapshot = await h.reader.readSnapshot(request({ filePath: allowedPath }));
+    assert.equal(snapshot.filePath, allowedPath);
+    assert.equal(snapshot.baseRef, "main");
+    assert.equal(snapshot.baseCommitSha, commitSha);
+    assert.equal(snapshot.file.content, content);
+    assert.equal(snapshot.file.blobSha, blobSha);
+    assert.equal(snapshot.file.mode, "100644");
+    assert.equal(snapshot.file.fileType, "blob");
   }
 });

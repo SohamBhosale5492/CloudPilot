@@ -12,6 +12,7 @@ export interface TrustedRepositorySnapshotRequest {
   installationRecordId: string;
   immutableRepositoryId: string;
   filePath: string;
+  requireAbsentBranch?: string;
 }
 
 /**
@@ -34,14 +35,19 @@ export interface PrepareRemediationArtifactInput {
 }
 
 export class RemediationExecutionArtifactPreparationService {
+  private readonly acceptedIssuers: ReadonlySet<string>;
+
   constructor(
     private readonly proposals: PrismaRemediationProposalRepository,
     private readonly identities: IdentityResolver,
-    private readonly expectedIssuer: string
-  ) {}
+    private readonly expectedIssuer: string,
+    acceptedIssuers?: ReadonlySet<string>
+  ) {
+    this.acceptedIssuers = acceptedIssuers ?? new Set([expectedIssuer]);
+  }
 
   async prepare(input: PrepareRemediationArtifactInput): Promise<{ artifactHash: string; replayed: boolean }> {
-    if (!input.identity || input.identity.issuer !== this.expectedIssuer || !input.identity.subject) {
+    if (!input.identity || !this.acceptedIssuers.has(input.identity.issuer) || !input.identity.subject) {
       throw new Error("Verified remediation identity is required.");
     }
     const user = await this.identities.resolve(input.identity, false);

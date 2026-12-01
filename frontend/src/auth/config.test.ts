@@ -10,10 +10,20 @@ const validEnv = {
 } as ImportMetaEnv;
 
 describe("frontend authentication configuration", () => {
-  it("requires explicit Entra tenant, client, API, and scope configuration", () => {
+  it("allows GitHub-only session authentication without Entra environment configuration", () => {
     const result = readFrontendConfig({} as ImportMetaEnv, "http://localhost:5173");
+    expect(result.errors).toEqual([]);
+    expect(result.config).toEqual({
+      microsoft: null,
+      apiBaseUrl: "/",
+      redirectUri: "http://localhost:5173"
+    });
+  });
+
+  it("rejects partial Entra configuration when any VITE_ENTRA_* variable is provided", () => {
+    const result = readFrontendConfig({ VITE_ENTRA_TENANT_ID: validEnv.VITE_ENTRA_TENANT_ID } as ImportMetaEnv, "http://localhost:5173");
     expect(result.config).toBeNull();
-    expect(result.errors).toHaveLength(4);
+    expect(result.errors).toHaveLength(3);
     expect(result.errors.join(" ")).toContain("VITE_ENTRA_API_SCOPE");
   });
 
@@ -22,7 +32,8 @@ describe("frontend authentication configuration", () => {
     expect(result.errors).toEqual([]);
     expect(result.config?.redirectUri).toBe("http://localhost:5173");
     expect(result.config?.apiBaseUrl).toBe("/");
-    expect(createMsalConfiguration(result.config!).auth.authority).toBe("https://login.microsoftonline.com/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
+    expect(result.config?.microsoft).not.toBeNull();
+    expect(createMsalConfiguration(result.config!.microsoft!).auth.authority).toBe("https://login.microsoftonline.com/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
   });
 
   it("rejects malformed tenant and client identifiers", () => {

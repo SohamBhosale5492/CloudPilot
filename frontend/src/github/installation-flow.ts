@@ -3,6 +3,7 @@ export const GITHUB_INSTALLATION_RETURN_KEY = "cloudpilot:github-installation:re
 export interface GitHubInstallationReturnContext {
   projectPath: string;
   organizationId: string;
+  mode?: "binding" | "import";
 }
 
 const APP_SLUG_PATH = /^\/apps\/[a-z0-9](?:[a-z0-9-]{0,98}[a-z0-9])?\/installations\/new$/;
@@ -34,12 +35,15 @@ export function redirectToGitHubInstallation(
 }
 
 export function storeGitHubInstallationReturn(context: GitHubInstallationReturnContext): boolean {
-  const path = safeProjectPath(context.projectPath);
+  const path = safeReturnPath(context.projectPath, context.mode);
   if (!path || !ORGANIZATION_ID.test(context.organizationId)) {
     throw new Error("The GitHub installation return context is invalid.");
   }
+  const payload: GitHubInstallationReturnContext = context.mode
+    ? { projectPath: path, organizationId: context.organizationId, mode: context.mode }
+    : { projectPath: path, organizationId: context.organizationId };
   try {
-    window.sessionStorage.setItem(GITHUB_INSTALLATION_RETURN_KEY, JSON.stringify({ projectPath: path, organizationId: context.organizationId }));
+    window.sessionStorage.setItem(GITHUB_INSTALLATION_RETURN_KEY, JSON.stringify(payload));
     return true;
   } catch {
     return false;
@@ -59,21 +63,24 @@ export function readGitHubInstallationReturn(consume = false): GitHubInstallatio
     const value: unknown = JSON.parse(raw);
     if (!value || typeof value !== "object" || Array.isArray(value)) return null;
     const record = value as Record<string, unknown>;
-    const projectPath = typeof record.projectPath === "string" ? safeProjectPath(record.projectPath) : null;
+    const mode = record.mode === "import" ? "import" : record.mode === "binding" ? "binding" : undefined;
+    const projectPath = typeof record.projectPath === "string" ? safeReturnPath(record.projectPath, mode) : null;
     const organizationId = record.organizationId;
     if (!projectPath || typeof organizationId !== "string" || !ORGANIZATION_ID.test(organizationId)) return null;
-    return { projectPath, organizationId };
+    return mode ? { projectPath, organizationId, mode } : { projectPath, organizationId };
   } catch {
     return null;
   }
 }
 
-function safeProjectPath(value: string): string | null {
+function safeReturnPath(value: string, mode?: "binding" | "import"): string | null {
   if (!value.startsWith("/") || value.startsWith("//")) return null;
   try {
     const url = new URL(value, window.location.origin);
-    if (url.origin !== window.location.origin || url.search || url.hash || !/^\/projects\/[^/]+$/.test(url.pathname)) return null;
-    return url.pathname;
+    if (url.origin !== window.location.origin || url.search || url.hash) return null;
+    if (/^\/projects\/[^/]+$/.test(url.pathname)) return url.pathname;
+    if (mode === "import" && url.pathname === "/projects") return url.pathname;
+    return null;
   } catch {
     return null;
   }

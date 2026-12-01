@@ -166,6 +166,24 @@ export class ArtifactOnlyGitHubWriter {
 
       const ref = await client.readReference(repository, input.context.baseRef, controller.signal);
       if (ref.sha !== input.context.baseCommitSha) throw new WriterFailure("base_ref_moved");
+      const predecessor = input.context.predecessorBranch;
+      if (predecessor) {
+        if (repository.defaultBranch !== input.context.baseRef) throw new WriterFailure("base_ref_moved");
+        try {
+          await client.readReference(repository, predecessor, controller.signal);
+          throw new WriterFailure("source_state_mismatch");
+        } catch (error) {
+          if (!(error instanceof ArtifactGitHubClientError) || error.code !== "not_found") throw error;
+        }
+        const prCapability = await this.capabilities.issueDraftPullRequestCapability(input.capability);
+        const prClient = prCapability && this.capabilities.pullRequestClientFor(prCapability);
+        if (!prClient) throw new WriterFailure("source_state_mismatch");
+        const prRepository = await prClient.resolveRepository(controller.signal);
+        if (!this.repositoryMatches(prRepository, input.context, input.capability) || prRepository.defaultBranch !== input.context.baseRef ||
+            (await prClient.listPullRequestsForHead(prRepository, predecessor, null, controller.signal)).length)
+          throw new WriterFailure("source_state_mismatch");
+        await guard();
+      }
       const baseCommit = await client.readCommit(repository, input.context.baseCommitSha, controller.signal);
       if (baseCommit.sha !== input.context.baseCommitSha) throw new WriterFailure("source_state_mismatch");
       const baseRoot = await client.readTree(repository, baseCommit.treeSha, controller.signal);
@@ -193,6 +211,8 @@ export class ArtifactOnlyGitHubWriter {
       const renderedBytes = input.context.renderedBytes;
       if (sha256(renderedBytes) !== input.context.renderedContentSha256) throw new WriterFailure("invalid_trust_input");
       const baseEntries = await flattenTree(client, repository, baseCommit.treeSha, controller.signal);
+      if (predecessor && (await client.readReference(repository, input.context.baseRef, controller.signal)).sha !== input.context.baseCommitSha)
+        throw new WriterFailure("base_ref_moved");
       const expectedBlobSha = gitBlobSha(renderedBytes);
 
       const blobOperation = internalMutationBoundary<GitHubBlob | undefined, GitHubBlob>({

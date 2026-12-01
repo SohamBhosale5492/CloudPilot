@@ -1,11 +1,12 @@
 import type { AuthenticatedRouteContext, AuthenticatedRouteExtension } from "../../../phase-06/src/api/server.js";
 import type { IdentityResolver } from "../identity/identity-resolver.js";
-import type { VerifiedExternalIdentity } from "../identity/external-identity.js";
+import { resolveAuthenticatedExternalIdentity, type VerifiedExternalIdentity } from "../identity/external-identity.js";
 import { PrismaOrganizationAuthorizationService } from "../organizations/authorization-service.js";
 import { ProjectAdoptionError, PrismaProjectAdoptionService } from "../organizations/project-adoption-service.js";
 
 export interface OrganizationAuthorizationRoutesOptions {
   expectedIssuer: string;
+  acceptedIssuers?: ReadonlySet<string>;
   allowFirstUseProvisioning: boolean;
 }
 
@@ -113,10 +114,11 @@ export class OrganizationAuthorizationApiRoutes implements AuthenticatedRouteExt
   }
 
   private async resolveIdentity(context: AuthenticatedRouteContext) {
-    const principal: VerifiedExternalIdentity = {
-      issuer: this.options.expectedIssuer,
-      subject: context.identity.userId
-    };
+    const principal: VerifiedExternalIdentity = resolveAuthenticatedExternalIdentity(
+      context.identity,
+      this.options.expectedIssuer,
+      this.options.acceptedIssuers
+    );
     return this.identities.resolve(principal, this.options.allowFirstUseProvisioning);
   }
 

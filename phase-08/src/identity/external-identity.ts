@@ -15,3 +15,17 @@ export function validateExternalIdentity(identity: VerifiedExternalIdentity): vo
     throw new Error("Verified identity subject is invalid.");
   }
 }
+
+export function resolveAuthenticatedExternalIdentity(
+  identity: { readonly userId: string; readonly issuer?: string },
+  fallbackExpectedIssuer: string,
+  acceptedIssuers?: ReadonlySet<string>
+): VerifiedExternalIdentity {
+  const issuer = identity.issuer ?? fallbackExpectedIssuer;
+  if (acceptedIssuers && !acceptedIssuers.has(issuer)) {
+    throw new Error("Verified identity issuer is not accepted.");
+  }
+  const resolved: VerifiedExternalIdentity = { issuer, subject: identity.userId };
+  validateExternalIdentity(resolved);
+  return resolved;
+}

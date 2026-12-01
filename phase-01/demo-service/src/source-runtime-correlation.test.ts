@@ -3,6 +3,7 @@ import test from "node:test";
 import { evaluateGap } from "./gap-engine.js";
 import { inspectExpectedObservabilityRequirement } from "./inspectors.js";
 import { analyzeNodeExpressSource } from "./source-observability-analysis.js";
+import { createTrustedSelfHostedPolicy } from "./telemetry-network-policy.js";
 
 function response(value: unknown): Response { return new Response(JSON.stringify(value), { status: 200, headers: { "content-type": "application/json" } }); }
 
@@ -57,12 +58,13 @@ test("source-derived request metric and trace requirements correlate to exact mo
     assert.equal(url.searchParams.get("service"), "alumni-api");
     return response({ data: [{ spans: [{ operationName: "GET /health" }], processes: { p1: { serviceName: "alumni-api" } } }] });
   };
+  const selfHostedPolicy = createTrustedSelfHostedPolicy(["http://prometheus:9090", "http://jaeger:16686"]);
   const metricEvidence = await inspectExpectedObservabilityRequirement(metricRequirement, {
     prometheusBaseUrl: "http://prometheus:9090", metricConfigs: analysis.metricConfigs,
-    fetchImpl: fetchPrometheus, allowPrivateIps: true, evaluatedAt: now, collectedAt: now
+    fetchImpl: fetchPrometheus, telemetryNetworkPolicy: selfHostedPolicy, evaluatedAt: now, collectedAt: now
   });
   const traceEvidence = await inspectExpectedObservabilityRequirement(traceRequirement, {
-    traceBackendUrl: "http://jaeger:16686", fetchImpl: fetchJaeger, allowPrivateIps: true, collectedAt: now
+    traceBackendUrl: "http://jaeger:16686", fetchImpl: fetchJaeger, telemetryNetworkPolicy: selfHostedPolicy, collectedAt: now
   });
   assert.equal(metricEvidence.available, true, JSON.stringify(metricEvidence));
   assert.equal(metricEvidence.complete, true, JSON.stringify(metricEvidence));

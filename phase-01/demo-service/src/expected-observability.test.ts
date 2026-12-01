@@ -297,3 +297,77 @@ test("normalizes empty requirement groups successfully", () => {
   });
 });
 
+
+test("normalizeExpectedObservability supports optional serviceName on healthChecks and rejects invalid values", () => {
+  const valid = normalizeExpectedObservability({
+    schemaVersion: "cloudpilot.expected-observability.v1",
+    serviceId: "cloudpilot-demo-store",
+    requirements: {
+      metrics: [],
+      logs: [],
+      traces: [],
+      healthChecks: [
+        { id: "order_service_readiness_health", signal: "health", kind: "http", endpoint: "/ready", serviceName: "order-service" },
+        { id: "legacy_health", signal: "health", kind: "http", endpoint: "/health" }
+      ],
+      alerts: []
+    }
+  });
+  assert.equal(valid.status, "valid");
+  const readiness = valid.model?.requirements.find((r) => r.id === "order_service_readiness_health") as { serviceName?: string } | undefined;
+  const legacy = valid.model?.requirements.find((r) => r.id === "legacy_health") as { serviceName?: string } | undefined;
+  assert.equal(readiness?.serviceName, "order-service");
+  assert.equal(legacy?.serviceName, undefined);
+
+  const invalid = normalizeExpectedObservability({
+    schemaVersion: "cloudpilot.expected-observability.v1",
+    serviceId: "cloudpilot-demo-store",
+    requirements: {
+      metrics: [],
+      logs: [],
+      traces: [],
+      healthChecks: [
+        { id: "bad_health", signal: "health", kind: "http", endpoint: "/ready", serviceName: "bad service!" }
+      ],
+      alerts: []
+    }
+  });
+  assert.equal(invalid.status, "invalid");
+});
+
+test("normalizeExpectedObservability supports optional serviceName on logs and rejects invalid values", () => {
+  const valid = normalizeExpectedObservability({
+    schemaVersion: "cloudpilot.expected-observability.v1",
+    serviceId: "cloudpilot-demo-store",
+    requirements: {
+      metrics: [],
+      logs: [
+        { id: "order_service_structured_logs", signal: "log", fields: ["timestamp", "level", "service", "message", "correlation_id"], serviceName: "order-service" },
+        { id: "legacy_logs", signal: "log", fields: ["level", "message"] }
+      ],
+      traces: [],
+      healthChecks: [],
+      alerts: []
+    }
+  });
+  assert.equal(valid.status, "valid");
+  const orderLog = valid.model?.requirements.find((r) => r.id === "order_service_structured_logs") as { serviceName?: string } | undefined;
+  const legacyLog = valid.model?.requirements.find((r) => r.id === "legacy_logs") as { serviceName?: string } | undefined;
+  assert.equal(orderLog?.serviceName, "order-service");
+  assert.equal(legacyLog?.serviceName, undefined);
+
+  const invalid = normalizeExpectedObservability({
+    schemaVersion: "cloudpilot.expected-observability.v1",
+    serviceId: "cloudpilot-demo-store",
+    requirements: {
+      metrics: [],
+      logs: [
+        { id: "bad_log", signal: "log", fields: ["message"], serviceName: 'order-service"} or {foo="bar' }
+      ],
+      traces: [],
+      healthChecks: [],
+      alerts: []
+    }
+  });
+  assert.equal(invalid.status, "invalid");
+});

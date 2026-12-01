@@ -26,7 +26,7 @@ function remediation(status = "pending"): Remediation {
     invalidatedByIdentityUserId: null, invalidatedAt: null,
     executionArtifact: null, executionArtifactHash: null, approvedArtifactHash: null,
     prUrl: null, patchSummary: null, errorMessage: null, retriesLeft: 3, workerId: null,
-    leaseToken: null, claimedAt: null, heartbeatAt: null, leaseExpiresAt: null, nextAttemptAt: null,
+    leaseToken: null, claimedAt: null, heartbeatAt: null, leaseExpiresAt: null, nextAttemptAt: null, archivedAt: null,
     createdAt: new Date("2026-01-01T00:00:00Z"), updatedAt: new Date("2026-01-01T00:00:00Z")
   };
 }

@@ -1,6 +1,6 @@
 import type { AuthenticatedRouteContext, AuthenticatedRouteExtension } from "../../../phase-06/src/api/server.js";
 import { IdentityResolutionError, type IdentityResolver } from "../identity/identity-resolver.js";
-import type { VerifiedExternalIdentity } from "../identity/external-identity.js";
+import { resolveAuthenticatedExternalIdentity, type VerifiedExternalIdentity } from "../identity/external-identity.js";
 import {
   GitHubInstallationCallbackError,
   GitHubInstallationCallbackService,
@@ -11,6 +11,7 @@ import { GitHubInstallationVerificationError } from "../github/installation-veri
 
 export interface GitHubInstallationCallbackRouteOptions {
   expectedIssuer: string;
+  acceptedIssuers?: ReadonlySet<string>;
   allowFirstUseProvisioning: boolean;
 }
 
@@ -27,24 +28,55 @@ export class GitHubInstallationCallbackApiRoutes implements AuthenticatedRouteEx
     let body: unknown;
     try { body = await context.parseJsonBody(); }
     catch { context.sendJson(400, { error: "Invalid JSON request body." }); return true; }
-    if (!isRecord(body) || Object.keys(body).sort().join(",") !== "installationId,setupAction,state" ||
-        typeof body.installationId !== "string" || !parseGitHubInstallationId(body.installationId) ||
-        !isValidGitHubConnectState(body.state) || (body.setupAction !== "install" && body.setupAction !== "update")) {
+    if (!isRecord(body)) {
+      context.sendJson(400, { error: "Callback requires installationId, state, and setupAction 'install' or 'update'." });
+      return true;
+    }
+
+    const keys = Object.keys(body).sort();
+    const allowedRequestKeys = keys.join(",") === "setupAction,state";
+    const allowedInstallKeys = keys.join(",") === "installationId,setupAction,state" || keys.join(",") === "code,installationId,setupAction,state";
+    const isApprovalRequest = allowedRequestKeys && body.setupAction === "request" && isValidGitHubConnectState(body.state);
+    const hasValidCode = body.code === undefined || (typeof body.code === "string" && body.code.trim().length > 0 && body.code.length <= 512);
+    const isInstallOrUpdate = allowedInstallKeys &&
+      typeof body.installationId === "string" && Boolean(parseGitHubInstallationId(body.installationId)) &&
+      isValidGitHubConnectState(body.state) &&
+      (body.setupAction === "install" || body.setupAction === "update") &&
+      hasValidCode;
+
+    if (!isApprovalRequest && !isInstallOrUpdate) {
       context.sendJson(400, { error: "Callback requires installationId, state, and setupAction 'install' or 'update'." });
       return true;
     }
 
     try {
-      const principal: VerifiedExternalIdentity = {
-        issuer: this.options.expectedIssuer,
-        subject: context.identity.userId
-      };
+      const principal: VerifiedExternalIdentity = resolveAuthenticatedExternalIdentity(
+        context.identity,
+        this.options.expectedIssuer,
+        this.options.acceptedIssuers
+      );
       const identity = await this.identities.resolve(principal, this.options.allowFirstUseProvisioning);
-      const result = await this.callback.complete({
+
+      if (isApprovalRequest) {
+        const result = await this.callback.completeApprovalRequest({
+          identityUserId: identity.id,
+          state: body.state as string,
+          setupAction: "request"
+        });
+        context.sendJson(202, result);
+        return true;
+      }
+
+      const callbackInput = {
         identityUserId: identity.id,
-        installationId: body.installationId,
-        state: body.state
-      });
+        installationId: body.installationId as string,
+        state: body.state as string,
+        ...(context.identity.authProvider === "github"
+          ? { actorProvider: "github", actorSubject: principal.subject }
+          : {}),
+        ...(typeof body.code === "string" ? { oauthCode: body.code.trim() } : {})
+      };
+      const result = await this.callback.complete(callbackInput);
       context.sendJson(result.alreadyConnected ? 200 : 201, result);
       return true;
     } catch (error) {
@@ -54,9 +86,13 @@ export class GitHubInstallationCallbackApiRoutes implements AuthenticatedRouteEx
       }
       if (error instanceof GitHubInstallationCallbackError) {
         const statusCode = error.code === "intent_expired_or_consumed" || error.code === "installation_conflict" ? 409
-          : error.code === "initiator_mismatch" ? 403
-            : error.code === "organization_forbidden" ? 404 : 400;
-        context.sendJson(statusCode, { error: error.message });
+          : error.code === "initiator_mismatch" || error.code === "installation_entitlement_denied" ? 403
+            : error.code === "installation_entitlement_unverified" ? 422
+              : error.code === "organization_forbidden" ? 404 : 400;
+        const payload = (error.code === "installation_entitlement_denied" || error.code === "installation_entitlement_unverified")
+          ? { error: error.message, code: error.code }
+          : { error: error.message };
+        context.sendJson(statusCode, payload);
         return true;
       }
       if (error instanceof GitHubInstallationVerificationError) {

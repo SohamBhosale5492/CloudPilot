@@ -15,6 +15,38 @@ const lease: ScanLease = {
   leaseToken: "11111111-1111-4111-8111-111111111111"
 };
 
+test("new scans are explicitly recorded as telemetry executions", async () => {
+  let createdData: Record<string, unknown> | undefined;
+  const repo = new ScanRepository(mockPrisma({
+    scan: { create: async ({ data }: { data: Record<string, unknown> }) => { createdData = data; return data; } }
+  }));
+  await repo.create({ tenantId: "tenant-1", projectId: "project-1" });
+  assert.equal(createdData?.recordOrigin, "execution");
+  assert.equal(createdData?.sourceScanId, null);
+});
+
+test("scan history retains tenant-scoped cursor pagination and origin metadata", async () => {
+  const calls: Array<Record<string, any>> = [];
+  const rows = [
+    { id: "scan-1", recordOrigin: "execution", sourceScanId: null },
+    { id: "scan-2", recordOrigin: "organization_adoption", sourceScanId: "scan-source" }
+  ];
+  const repo = new ScanRepository(mockPrisma({ scan: {
+    async findFirst(args: Record<string, any>) { assert.deepEqual(args.where, { id: "scan-1", tenantId: "tenant-1", projectId: "project-1" }); return rows[0]; },
+    async findMany(args: Record<string, any>) { calls.push(args); return args.cursor ? rows.slice(1) : rows; }
+  } }));
+  const first = await repo.listByProject("tenant-1", "project-1", { limit: 1 });
+  assert.deepEqual(first.items, [rows[0]]);
+  assert.equal(first.nextCursor, "scan-1");
+  assert.equal(first.hasMore, true);
+  const second = await repo.listByProject("tenant-1", "project-1", { limit: 1, cursor: "scan-1" });
+  assert.deepEqual(second.items, [rows[1]]);
+  assert.equal(calls[0].where.tenantId, "tenant-1");
+  assert.equal(calls[0].where.projectId, "project-1");
+  assert.equal(calls[1].cursor.id, "scan-1");
+  assert.equal(calls[1].skip, 1);
+});
+
 test("claim generates a fresh UUID per successful claim and returns no token when no row is claimed", async () => {
   const claimTokens: string[] = [];
   let claimsRemaining = 2;

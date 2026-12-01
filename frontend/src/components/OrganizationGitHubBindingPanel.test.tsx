@@ -219,4 +219,26 @@ describe("OrganizationGitHubBindingPanel", () => {
     await waitFor(() => expect(api.listInstallationRepositories).toHaveBeenCalledTimes(2));
     expect(await screen.findByRole("option", { name: "SohamBhosale5492/CloudPilot" })).toBeInTheDocument();
   });
+
+  it("exposes Disconnect immediately for an active binding without selecting an installation and surfaces active-execution 409 conflicts", async () => {
+    api.listOrganizationInstallations.mockResolvedValue({ installations: [] });
+    api.getOrganizationProjectBinding.mockResolvedValue({
+      binding: { id: "binding-1", installationRecordId: "install-record", repositoryId: "9007199254740999", owner: "acme", name: "service", status: "active" }
+    });
+    api.disconnectOrganizationProjectRepository
+      .mockRejectedValueOnce(new ApiError("Cannot disconnect GitHub repository while a remediation execution is active or awaiting reconciliation.", 409))
+      .mockResolvedValueOnce({ id: "binding-1", status: "disconnected" });
+
+    render(<OrganizationGitHubBindingPanel projectId="project-1" />);
+    fireEvent.change(await screen.findByLabelText("Organization"), { target: { value: "org-1" } });
+
+    const disconnectBtn = await screen.findByRole("button", { name: "Disconnect" });
+    fireEvent.click(disconnectBtn);
+    expect(await screen.findByRole("alert")).toHaveTextContent(/remediation execution is active/i);
+    expect(screen.getByText(/acme\/service/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Disconnect" }));
+    await waitFor(() => expect(api.disconnectOrganizationProjectRepository).toHaveBeenCalledTimes(2));
+    expect(await screen.findByText("The organization-scoped repository binding was disconnected.")).toBeInTheDocument();
+  });
 });

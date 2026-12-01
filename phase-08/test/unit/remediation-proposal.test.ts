@@ -32,6 +32,7 @@ type State = {
   remediations: Record<string, any>[];
   scans?: Array<{ id: string; tenant_id: string; project_id: string; status: string; completed_at: Date | null; created_at: Date }>;
   findings?: Array<{ id: string; tenant_id: string; project_id: string; scan_id: string; requirement_id: string; rule_id: string; rule_version: string; signal: string; outcome: string; created_at: Date }>;
+  blockingPeers?: Array<{ id: string; status: string; approval_state: string | null; pull_request_url: string | null; pull_request_number: number | null }>;
   audit: unknown[];
   organizationAudit: Record<string, any>[];
   failOrganizationAudit: boolean;
@@ -114,6 +115,9 @@ function fakePrisma(state = initialState()) {
           const key = values[0];
           return data.remediations.filter((item) => item.idempotency_key === key);
         }
+        if (normalizedSql.startsWith("SELECT peer.id, peer.status, peer.approval_state")) {
+          return data.blockingPeers ?? [];
+        }
         if (normalizedSql.startsWith("SELECT s.id AS scan_id, resolved.outcome AS outcome, s.completed_at AS completed_at FROM findings orig")) {
           const [origFindingId, reqTenant, reqProject, proposalCreatedAt] = values as [string, string, string, Date];
           const scans = data.scans ?? [];
@@ -139,8 +143,12 @@ function fakePrisma(state = initialState()) {
               resolved.signal === orig.signal
             )
             .sort((a, b) => ((b.scan!.completed_at ?? b.scan!.created_at).getTime() - (a.scan!.completed_at ?? a.scan!.created_at).getTime()) || b.scan!.id.localeCompare(a.scan!.id));
-          if (!matches[0]) return [];
-          return [{ scan_id: matches[0].scan!.id, outcome: matches[0].resolved.outcome, completed_at: matches[0].scan!.completed_at }];
+          if (matches.length === 0) return [];
+          return matches.map((m) => ({
+            scan_id: m.scan!.id,
+            outcome: m.resolved.outcome,
+            completed_at: m.scan!.completed_at
+          }));
         }
         if (normalizedSql.startsWith("SELECT id, created_at FROM remediations WHERE id =")) {
           const [cursorId, reqTenant, reqProject, reqOrg] = values;
@@ -818,7 +826,25 @@ test("proposal creation from a pre-adoption scan materializes organization-scope
     reason: "No matching request metric was observed.",
     evidenceJson: legacyEvidence,
     createdAt: legacyCreatedAt
-  }];
+  }, ...Array.from({ length: 4 }, (_, index) => ({
+    id: `legacy-finding-${index + 2}`,
+    tenantId,
+    organizationId: null,
+    projectId,
+    scanId: legacyScanId,
+    attemptNumber: 1,
+    requirementId: `legacy-requirement-${index + 2}`,
+    ruleId: "request-rate",
+    ruleVersion: "1",
+    signal: "metric",
+    outcome: "gap",
+    expected: "minimumCount >= 1",
+    observed: "0",
+    reason: `Legacy finding ${index + 2}`,
+    evidenceJson: { query: "up", datapoints: 0 },
+    createdAt: legacyCreatedAt
+  }))];
+  const originalFindings = findings.map((finding) => ({ ...finding }));
 
   const state = initialState();
   const h = fakePrisma(state);
@@ -921,17 +947,20 @@ test("proposal creation from a pre-adoption scan materializes organization-scope
   });
   assert.equal(created.replayed, false);
   assert.equal(scans.length, 2);
-  assert.equal(findings.length, 2);
+  assert.equal(findings.length, 6);
   assert.equal(scans[0].id, legacyScanId);
   assert.equal(scans[0].organizationId, null);
   assert.equal(findings[0].id, legacyFindingId);
   assert.equal(findings[0].organizationId, null);
   assert.deepEqual(findings[0].evidenceJson, legacyEvidence);
+  assert.deepEqual(findings.slice(0, 5), originalFindings, "all five legacy findings remain unchanged");
 
   const adoptedScan = scans[1];
-  const adoptedFinding = findings[1];
+  const adoptedFinding = findings[5];
   assert.notEqual(adoptedScan.id, legacyScanId);
   assert.equal(adoptedScan.organizationId, organizationId);
+  assert.equal(adoptedScan.recordOrigin, "organization_adoption");
+  assert.equal(adoptedScan.sourceScanId, legacyScanId);
   assert.equal(adoptedScan.status, "completed");
   assert.deepEqual(adoptedScan.createdAt, legacyCreatedAt);
   assert.notEqual(adoptedFinding.id, legacyFindingId);
@@ -951,7 +980,7 @@ test("proposal creation from a pre-adoption scan materializes organization-scope
   assert.equal(replayed.replayed, true);
   assert.equal(replayed.proposal.id, created.proposal.id);
   assert.equal(scans.length, 2);
-  assert.equal(findings.length, 2);
+  assert.equal(findings.length, 6);
 
   const prepared = await preparationService(repo).prepare({
     tenantId,
@@ -1007,6 +1036,9 @@ test("structured metric finding renders demo_http_server_requests_total and requ
       "# cloudpilot:metrics",
       "metrics:",
       "  - name: demo_http_server_requests_total",
+      "    service: demo-service",
+      "    route: /api/demo",
+      "    method: GET",
       "    labels:",
       "      service: demo-service",
       "      route: /api/demo",
@@ -1266,4 +1298,122 @@ test("subsequent scan with gap or unknown keeps findingResolution unresolved; on
     latestOutcome: "pass",
     verifiedAt: t3.toISOString()
   });
+
+  // Subsequent idle scan returning inconclusive preserves prior resolved state without false regression.
+  const t4 = new Date("2026-01-01T03:00:00Z");
+  state.scans.push({ id: "scan-4", tenant_id: tenantId, project_id: projectId, status: "completed", completed_at: t4, created_at: t4 });
+  state.findings.push({
+    id: "finding-4",
+    tenant_id: tenantId,
+    project_id: projectId,
+    scan_id: "scan-4",
+    requirement_id: "http-requests",
+    rule_id: "request-rate",
+    rule_version: "1",
+    signal: "metric",
+    outcome: "inconclusive",
+    created_at: t4
+  });
+
+  const idleRead = await repo.read({ tenantId, remediationId: proposalId, identityUserId: identityId });
+  assert.deepEqual(idleRead.findingResolution, {
+    status: "resolved",
+    resolvedScanId: "scan-3",
+    latestScanId: "scan-4",
+    latestOutcome: "inconclusive",
+    verifiedAt: t3.toISOString()
+  });
+
+  // Inconclusive metric findings must be refused if remediation creation is attempted.
+  const inconclusiveRepo = new PrismaRemediationProposalRepository(
+    fakePrisma({ ...initialState(), finding: { ...initialState().finding, outcome: "inconclusive" } }).prisma
+  );
+  await assert.rejects(
+    () => inconclusiveRepo.create(createInput),
+    (err: unknown) => err instanceof RemediationProposalError && err.statusCode === 422
+  );
+
+  // Genuine regression returning gap in a subsequent scan transitions findingResolution to unresolved.
+  const t5 = new Date("2026-01-01T04:00:00Z");
+  state.scans.push({ id: "scan-5", tenant_id: tenantId, project_id: projectId, status: "completed", completed_at: t5, created_at: t5 });
+  state.findings.push({
+    id: "finding-5",
+    tenant_id: tenantId,
+    project_id: projectId,
+    scan_id: "scan-5",
+    requirement_id: "http-requests",
+    rule_id: "request-rate",
+    rule_version: "1",
+    signal: "metric",
+    outcome: "gap",
+    created_at: t5
+  });
+
+  const regressedRead = await repo.read({ tenantId, remediationId: proposalId, identityUserId: identityId });
+  assert.deepEqual(regressedRead.findingResolution, {
+    status: "unresolved",
+    resolvedScanId: null,
+    latestScanId: "scan-5",
+    latestOutcome: "gap",
+    verifiedAt: t5.toISOString()
+  });
+});
+
+test("executionArtifactMetadata exposes safe unified diffPreview and 409 conflicts return blocking proposal details", async () => {
+  const h = fakePrisma();
+  const { proposal } = await new PrismaRemediationProposalRepository(h.prisma).create(createInput);
+  const reader = {
+    async readSnapshot(request: { immutableRepositoryId: string; filePath: string }) {
+      return {
+        immutableRepositoryId: request.immutableRepositoryId,
+        baseRef: "main",
+        baseCommitSha: "a".repeat(40),
+        filePath: request.filePath,
+        file: { content: null, contentBase64: null, blobSha: null, mode: null, fileType: null, isRegularFile: true }
+      };
+    }
+  };
+  const repository = new PrismaRemediationProposalRepository(h.prisma, reader);
+  await preparationService(repository).prepare({ tenantId, remediationId: String(proposal.id), identity: verifiedIdentity });
+  const view = await repository.read({ tenantId, remediationId: String(proposal.id), identityUserId: identityId });
+  const artifactMeta = view.executionArtifact as Record<string, unknown>;
+  assert.equal("renderedContent" in artifactMeta, false);
+  const diffPreview = artifactMeta.diffPreview as { format: string; operation: string; addedLines: number; unifiedDiff: string };
+  assert.equal(diffPreview.format, "unified");
+  assert.equal(diffPreview.operation, "create");
+  assert.equal(diffPreview.addedLines > 0, true);
+  assert.match(diffPreview.unifiedDiff, /^\+\+\+ b\/config\/observability\/metrics\.yaml/m);
+
+  const conflictState = initialState();
+  conflictState.blockingPeers = [{
+    id: "77777777-7777-4777-8777-777777777777",
+    status: "open",
+    approval_state: "approved",
+    pull_request_url: "https://github.com/octo/sample/pull/12",
+    pull_request_number: 12
+  }];
+  const conflictRepo = new PrismaRemediationProposalRepository(fakePrisma(conflictState).prisma);
+  const routes = new RemediationProposalApiRoutes(
+    { async resolve() { return { id: identityId }; } } as never,
+    conflictRepo,
+    { expectedIssuer: verifiedIdentity.issuer }
+  );
+  let sentStatus = 0;
+  let sentPayload: Record<string, unknown> = {};
+  const ctx: AuthenticatedRouteContext = {
+    method: "POST",
+    pathname: `/api/v1/projects/${projectId}/remediation-proposals`,
+    url: new URL(`http://localhost/api/v1/projects/${projectId}/remediation-proposals`),
+    identity: { tenantId, userId: "verified-entra-subject", roles: ["admin"] } as never,
+    parseJsonBody: async () => ({ findingId }),
+    sendJson(status: number, body: unknown) {
+      sentStatus = status;
+      sentPayload = body as Record<string, unknown>;
+    }
+  } as unknown as AuthenticatedRouteContext;
+  await routes.handle(ctx);
+  assert.equal(sentStatus, 409);
+  assert.equal(sentPayload.existingProposalId, "77777777-7777-4777-8777-777777777777");
+  assert.equal(sentPayload.pullRequestUrl, "https://github.com/octo/sample/pull/12");
+  assert.equal(sentPayload.pullRequestNumber, 12);
 });

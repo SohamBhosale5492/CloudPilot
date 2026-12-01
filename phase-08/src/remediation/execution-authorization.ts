@@ -172,16 +172,21 @@ export class PrismaRemediationExecutionAuthorizationRepository implements Remedi
  * against baseCommitSha to close the unavoidable read/write TOCTOU window.
  */
 export class RemediationExecutionAuthorizationService {
+  private readonly acceptedIssuers: ReadonlySet<string>;
+
   constructor(
     private readonly identities: IdentityResolver,
     private readonly repository: RemediationExecutionAuthorizationRepository,
     private readonly snapshots: TrustedRepositorySnapshotReader,
     private readonly expectedIssuer: string,
-    private readonly now: () => Date = () => new Date()
-  ) {}
+    private readonly now: () => Date = () => new Date(),
+    acceptedIssuers?: ReadonlySet<string>
+  ) {
+    this.acceptedIssuers = acceptedIssuers ?? new Set([expectedIssuer]);
+  }
 
   async authorize(input: AuthorizeRemediationExecutionInput): Promise<RemediationExecutionAuthorizationResult> {
-    if (!input.identity || !input.tenantId || !input.remediationId || input.identity.issuer !== this.expectedIssuer || !input.identity.subject)
+    if (!input.identity || !input.tenantId || !input.remediationId || !this.acceptedIssuers.has(input.identity.issuer) || !input.identity.subject)
       return denied("identity_required");
     let user: Awaited<ReturnType<IdentityResolver["resolve"]>>;
     try { user = await this.identities.resolve(input.identity, false); }

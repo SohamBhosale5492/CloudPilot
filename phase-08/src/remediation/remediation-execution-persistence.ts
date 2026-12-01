@@ -728,8 +728,8 @@ export class RemediationExecutionPersistenceService {
           pullRequestUrl: input.completionEvidence!.result.pullRequestUrl
         } : {}) };
       await appendEvent(tx, next, "reconciliation_resolved", "reconciliation", null, null,
-        input.outcome, null, row.branchName, row.commitSha, row.pullRequestNumber, input.lease.actorIdentityUserId,
-        row.pullRequestUrl, input.code ?? null);
+        null, null, row.branchName, row.commitSha, row.pullRequestNumber, input.lease.actorIdentityUserId,
+        row.pullRequestUrl, input.code ?? null, { outcome: input.outcome });
       await this.auditWriter(tx, auditFor(next, "REMEDIATION_EXECUTION_RECONCILIATION_RESOLVED",
         { outcome: input.outcome, code: input.code ?? null }, input.lease.actorIdentityUserId));
       return true;

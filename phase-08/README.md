@@ -1,6 +1,45 @@
 # Phase 08 host integration and production bootstrap
 
-`src/main.ts` is the production process entry point. It composes the existing Phase 06 API server and Phase 08 host without starting a second HTTP server or running migrations. Remediation execution is disabled by default. Setting `CLOUDPILOT_ENABLE_REMEDIATION_WORKER=true` explicitly starts the Phase 08 lease-only worker after database/schema and GitHub App credential checks; that worker claims approved artifacts through the durable execution lifecycle and publishes only verified draft PRs. The production host does not compose the legacy Phase 07 planner/executor or global-token connector.
+## Existing local stack: daily operation
+
+From `C:\Users\Soham\Downloads\CloudPilot_Phase00`, use:
+
+```powershell
+.\CloudPilot\scripts\Start-CloudPilot.ps1
+.\CloudPilot\scripts\Get-CloudPilotStatus.ps1
+.\CloudPilot\scripts\Stop-CloudPilot.ps1
+# Restart: run Stop-CloudPilot.ps1, then Start-CloudPilot.ps1.
+```
+
+These commands manage the existing local Docker Desktop containers, built Phase 08 API, and Vite frontend. They require installed dependencies, an existing Phase 08 build, and the existing local API and frontend environment configuration. `Start-CloudPilot.ps1 -CheckOnly` validates application configuration without starting services. Startup starts Docker Desktop if needed, validates existing container project identities, and reuses containers and mounts. It does not run Compose interpolation or recreate containers: the existing Grafana password therefore remains intact and no `GRAFANA_ADMIN_PASSWORD` prompt is needed. Missing containers require explicit restoration with the original Compose configuration; these scripts do not provision replacements or apply migrations.
+
+Startup is idempotent. An unrelated or manually launched process occupying ports 3000 or 5173 is refused; stop it in its original terminal first. Subsequent launches use recorded PID/start-time identities and per-instance stop markers. State and logs are in `%LOCALAPPDATA%\CloudPilot\local-stack-<workspace hash>` (`api.error.log`, `frontend.error.log` and corresponding output logs). Shutdown requests graceful application exit, drains the supervised worker, and stops only validated existing stack containers. It never removes containers, volumes or records. If draining times out, it stops the shutdown sequence rather than terminating the worker.
+
+The API always runs with embedded execution disabled. Stack shutdown uses a separate `stack.paused` worker marker; startup clears only that maintenance pause after service checks pass. Scheduled Task enablement and the operator `stop.requested` marker are preserved. The currently disabled worker remains disabled. An explicitly enabled task without an operator stop marker may process approved proposals after stack startup; enabling it is a separate operator action.
+
+Local URLs: frontend `http://localhost:5173/`, API readiness `http://127.0.0.1:3000/health/readiness`, Grafana `http://127.0.0.1:3002/`, Prometheus `http://127.0.0.1:9090/`, Order Service readiness `http://127.0.0.1:4002/ready`.
+
+Persistence rehearsal verified unchanged database records, proposal resolution, dashboard configuration, environment configuration, worker settings and historical readiness samples across stop/start. **Jaeger currently stores traces in memory**, so Stop deliberately leaves it running to preserve those traces. Docker Desktop shutdown or laptop reboot will lose that in-memory trace history; durable Jaeger storage is not provided by these scripts. Loki data remains in its existing container. Do not remove/recreate containers or volumes as part of daily operation. No laptop reboot or Docker Desktop cold-start rehearsal was performed.
+
+Offline lifecycle checks: `CloudPilot\scripts\Test-CloudPilotLocalStack.ps1`. Run Phase 08 worker entry-point tests after building with `node --test dist/phase-08/test/unit/worker-main.test.js` from `phase-08`.
+
+`src/main.ts` is the API process entry point. `src/worker-main.ts` is the separate remediation worker entry point. Both reuse the Phase 08 host composition; the worker process does not listen on the API port. Remediation execution is disabled by default. Only the worker process accepts `CLOUDPILOT_ENABLE_REMEDIATION_WORKER=true`, after database/schema and GitHub App credential checks. The API refuses that flag to prevent accidental worker startup in both processes. The worker claims approved artifacts through the durable execution lifecycle and publishes only verified draft PRs. Neither entry point composes the legacy Phase 07 planner/executor or global-token connector.
+
+Run `npm run build` once, then supervise `npm run start:env` as the API and `npm run start:worker:env` as one separate worker instance. Configure the worker process with its own deployment environment containing the same runtime database and GitHub App settings plus `CLOUDPILOT_ENABLE_REMEDIATION_WORKER=true`. Keep that flag absent or `false` in the API environment. Configure the supervisor to restart the worker on failure; the PostgreSQL lease reaper handles interrupted work. The worker prints a ready line after validation and startup, and logs only failure stages. It exposes no HTTP listener. Stop the worker with SIGINT or SIGTERM for bounded drain and database disconnect. For emergency disablement, stop and disable its supervisor unit; do not start a replacement until the incident is reviewed. Multiple worker processes are safe against duplicate claims through durable leases, but deploy one supervised instance by default. Approval makes work eligible for automatic pickup while the worker is running; no per-proposal terminal command is needed. Never place migration credentials in either runtime process.
+
+For a local Windows deployment, `scripts/supervise-remediation-worker.ps1` runs the dedicated entry point as a child process, sets the worker flag only for that child, and never starts the API. It holds an exclusive local instance lock, restarts failed children with backoff, and stops after five exits within ten minutes. Logs and the stop marker live under the current user's LocalAppData `CloudPilot\remediation-worker` directory. `-Mode Status` prints supervisor state and the last 20 log lines. `-Mode Stop` writes the stop marker; the worker notices it within one second and drains before exiting. `-Mode Enable` clears the marker but does not start a task. Keep the scheduled task disabled until the deployment is explicitly authorized. Install it once under the same Windows account that can read the existing runtime configuration:
+
+```powershell
+$phaseRoot = 'C:\Users\Soham\Downloads\CloudPilot_Phase00\CloudPilot\phase-08'
+$action = New-ScheduledTaskAction -Execute (Get-Command pwsh).Source -Argument ('-NoProfile -File "' + $phaseRoot + '\scripts\supervise-remediation-worker.ps1" -Mode Run -EnableExecution') -WorkingDirectory $phaseRoot
+$trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+$settings = New-ScheduledTaskSettingsSet -Disable -MultipleInstances IgnoreNew -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Seconds 0)
+Register-ScheduledTask -TaskName 'CloudPilot-Remediation-Worker' -Action $action -Trigger $trigger -Settings $settings -User $env:USERNAME -RunLevel Limited
+```
+
+After reviewing the approved queue and the exact artifact, activate the deployment once: run `& "$phaseRoot\scripts\supervise-remediation-worker.ps1" -Mode Enable`, `Enable-ScheduledTask -TaskName 'CloudPilot-Remediation-Worker'`, then `& "$phaseRoot\..\scripts\Start-CloudPilot.ps1"`. The persistent `execution.enabled` marker and enabled logon task survive normal shutdowns and laptop restarts. `Stop-CloudPilot.ps1` writes a maintenance pause and waits for the active worker to drain; the next normal startup clears only that pause and resumes polling. The worker stays alive and idle between approved jobs. `Get-CloudPilotStatus.ps1` reports deployment enablement, process ownership and a fresh worker heartbeat. The authenticated `GET /api/v1/worker/status` endpoint supplies the frontend status banner; a stale or missing heartbeat is reported as unavailable, never as healthy.
+
+For emergency disablement, run `Disable-ScheduledTask -TaskName 'CloudPilot-Remediation-Worker'` and `& "$phaseRoot\scripts\supervise-remediation-worker.ps1" -Mode Stop`; wait for `-Mode Status` to report `supervisor_running=False`. This removes persistent enablement and requests a graceful drain without modifying approvals or the database. Resume only after operator review with the one-time activation commands above. The supervisor restarts a crashed child with backoff but stops after five exits in ten minutes; the Scheduled Task adds bounded supervisor restarts. Durable leases and manual review govern uncertain mutations. A Windows logon task starts when its account logs in, not before; use an approved service supervisor if unattended pre-login operation is required.
 
 ## Authoritative Prisma schema and migration operations
 
@@ -113,17 +152,21 @@ Runtime table grants are intentionally not blanket grants: no access is granted 
 Operator-reported acceptance: all 18 repository migrations are applied to the isolated acceptance database, and runtime-role permissions plus the five locking helpers were verified there. Those database results were not rerun in this sprint. Before production rollout, repeat the migration success/failure, startup/readiness, helper lock lifetime/contention, claim `SKIP LOCKED`, lease fencing, recovery/reconciliation, FK, artifact immutability, and runtime-denial checks in a separate approved environment. Production deployment and existing-object ownership conversion remain prerequisites.
 - `PORT` is optional and defaults to `3000`.
 - `HOST` is optional and defaults to `127.0.0.1`; it must be an IP address.
-- `CLOUDPILOT_ENABLE_REMEDIATION_WORKER` must be `true` or `false`; absent defaults to disabled. Only set `true` after separately accepting the GitHub App permissions, database runtime role, monitoring, and operational controls. The host validates App ID/private-key configuration before listening, then runs the artifact-only durable claim loop. With the flag absent or `false`, it remains off.
+- `CLOUDPILOT_ENABLE_REMEDIATION_WORKER` must be `true` or `false`; absent defaults to disabled. Set `true` only for the separate worker process after accepting the GitHub App permissions, database runtime role, monitoring, and operational controls. The API process rejects `true`. The worker validates App credentials and schema before polling.
 - `CLOUDPILOT_IDENTITY_PROVISIONING_ENABLED` must be `true` or `false`; it defaults to `false`. Unknown verified Entra principals are rejected without database writes unless explicitly enabled.
 - `CLOUDPILOT_ORGANIZATION_CREATION_ENABLED` must be `true` or `false`; it defaults to enabled only when `NODE_ENV=development`, otherwise disabled.
 - `CLOUDPILOT_MAX_ORGANIZATIONS_PER_USER` is optional, defaults to `5`, and accepts `1` through `100`. A process-local create throttle is an additional best-effort guard; production deployments should also enforce edge-level rate limits.
+- `CLOUDPILOT_TELEMETRY_NETWORK_MODE` controls outbound telemetry network security policy (`hosted_saas`, `trusted_local_development`, or `trusted_self_hosted`). It defaults strictly to `hosted_saas` when unset and rejects unrecognized values (fail closed). Only deployment operators configure these process variables; workspace users cannot override them.
+- `CLOUDPILOT_TELEMETRY_ALLOWED_LOCAL_TARGETS` is used only in `trusted_local_development` mode and must list explicit loopback `scheme://host:port` origins (for example `http://127.0.0.1:4002,http://127.0.0.1:9090,http://127.0.0.1:3100,http://127.0.0.1:16686`). Leaving it empty permits no local targets.
+- `CLOUDPILOT_TELEMETRY_ALLOWED_PRIVATE_TARGETS` is used only in `trusted_self_hosted` mode and must list explicit private `scheme://host:port` origins or `CIDR:port` entries. Link-local/metadata ranges, multicast, unspecified addresses, and sensitive infrastructure ports remain unconditionally blocked.
+- `CLOUDPILOT_TELEMETRY_ALLOWED_PUBLIC_PORTS` optionally overrides permitted destination ports for public endpoints (defaults to `80,443,3100,4002,8080,8443,9090,16686`; blocked infrastructure ports cannot be added).
 - The production execution path does not use `GITHUB_TOKEN` or `GITHUB_API_BASE_URL`; repository-scoped GitHub App tokens are used. `GITHUB_APP_ID` and `GITHUB_APP_PRIVATE_KEY` are required to execute approved work. No credential is required merely to keep the worker disabled.
 - The GitHub App install-start endpoint requires backend `GITHUB_APP_SLUG`; `CLOUDPILOT_GITHUB_CONNECT_INTENT_TTL_SECONDS` is optional, defaults to 600 seconds, and accepts 60 through 900 seconds. The App ID/private key are used only by the backend to create a short-lived App JWT for installation verification; no installation token is minted by this callback.
 - The independent GitHub App token service retrieves only App authentication credentials; webhook verification uses a separate credential-provider method. Its in-memory cache defaults to 256 entries, has a hard maximum of 1024, removes expired entries first, then evicts least-recently-used entries. The host does not expose a token endpoint or connect this service to remediation execution.
 - The host composes `PrismaTrustedOrganizationGitHubAuthorizationService` with a persisted resolver that requires an active binding and active installation scoped to the same tenant, organization, and project. Browser-supplied IDs remain selectors only, never proof of access.
 - Production authentication accepts Microsoft Entra ID v2 user access tokens for one tenant. Configure `OIDC_TENANT_ID` as the tenant GUID; `OIDC_ISSUER` must be exactly `https://login.microsoftonline.com/<OIDC_TENANT_ID>/v2.0`; `OIDC_AUDIENCE` must be the API app registration's client/application ID GUID; and `OIDC_ALLOWED_CLIENT_IDS` must be a non-empty comma-separated allowlist of client application ID GUIDs expected in `azp`. The verifier requires `ver: "2.0"`, `idtyp: "user"`, the configured `tid`, an allowlisted `azp`, and only `admin`, `operator`, or `viewer` in `roles`. Configure the API app registration to emit the optional `idtyp` claim for user access tokens (the `include_user_token` additional property); missing `idtyp` is rejected. Assign the matching app roles to users or groups. `OIDC_JWKS_URI` is optional; when omitted, the resolver discovers provider metadata from the exact issuer. If supplied, it must be HTTPS. The existing JWKS resolver blocks private IPs by default. No static signing secret is accepted by this production bootstrap. Local/provider-neutral verifier fixtures remain separate and do not use this Entra production contract.
 
-The worker flag is an explicit operational opt-in and remains off by default. The host starts the API first, then the worker; shutdown stops the worker before disconnecting Prisma. The worker reaps expired leases and claims one item at a time through the durable execution lifecycle. It never invokes the legacy runner, reads mutable repository URLs, or retries uncertain remote mutations. A crash with unresolved GitHub intent remains fenced for recovery/manual review; automatic remote reconciliation is not performed by the worker. Live GitHub execution and PostgreSQL worker acceptance have not been demonstrated by the unit tests in this change.
+The worker flag is an explicit deployment opt-in and remains off by default. The API and worker processes start independently. Worker shutdown drains active execution before disconnecting Prisma. The worker reaps expired leases and claims one item at a time through the durable execution lifecycle. It never invokes the legacy runner, reads mutable repository URLs, or retries uncertain remote mutations. A crash with unresolved GitHub intent remains fenced for recovery/manual review; automatic remote reconciliation is not performed by the worker. Unit tests do not establish live GitHub or PostgreSQL worker acceptance.
 
 The schema preflight checks required Phase 06 tables and the Milestone 1C identity/organization tables; when the remediation worker is enabled it also checks the remediation table and lease columns. It is a compatibility guard, not a schema migration or complete schema-drift detector. Deployment operators must deploy the canonical Phase 08 migrations separately and verify migration history before starting a release.
 
@@ -179,3 +222,56 @@ Stage 3E.2.10.4D adds an internal artifact-only Git object writer foundation. It
 Stage 3E.2.10.4E adds an internal deterministic branch/draft-PR publisher foundation. It accepts only a writer-produced runtime-branded commit result and its matching live artifact capability. Branch names derive from proposal and artifact identity; existing refs are accepted only at the exact verified commit, and unexpected refs are never overwritten. PR creation uses a separate token capability with exactly `{ pull_requests: "write", metadata: "read" }`; Git ref/tree/commit writes remain limited to the contents capability. The publisher verifies PR repository IDs, head ref/SHA, base ref/SHA, and current base ref, and performs one-page bounded reconciliation rather than retrying ambiguous non-idempotent requests. If the base moves after PR creation, it attempts to close only the matching draft; failure returns the unresolved PR number and URL for manual review. No rebase, regeneration, force update, merge, or automatic retry occurs. A GitHub request already accepted cannot be atomically cancelled by database lease loss. This publisher remains disconnected from the remediation runner; no live GitHub operation or production readiness is established.
 
 The human `POST /api/v1/remediation-executions/:executionId/reconciliation/resolve` endpoint supports only `failed` and `manual_review_required`. It cannot assert successful completion because that requires runtime-branded evidence from the trusted execution workflow; completion is recorded through that workflow, not from a human-supplied outcome.
+
+## GitHub OAuth sign-in and personal workspace provisioning (Phase C)
+
+CloudPilot supports provider-neutral authentication via either:
+1. **Microsoft Entra ID v2 Bearer tokens** (`OIDC_TENANT_ID`, `OIDC_ISSUER`, `OIDC_AUDIENCE`, `OIDC_ALLOWED_CLIENT_IDS`), or
+2. **A platform-owned GitHub OAuth App** (`GITHUB_OAUTH_CLIENT_ID`, `GITHUB_OAUTH_CLIENT_SECRET`, `GITHUB_OAUTH_CALLBACK_URL`) issuing server-managed opaque sessions (`HttpOnly`, `SameSite=Lax`, CSRF token cookie/header), or both together.
+
+At least one authentication provider must be configured; otherwise startup fails closed.
+
+### Why a dedicated GitHub OAuth App is used
+CloudPilot keeps user authentication completely separate from the repository remediation **GitHub App** (`GITHUB_APP_ID`, `GITHUB_APP_SLUG`, `GITHUB_APP_PRIVATE_KEY`). Individual end users only click **Continue with GitHub** and never register their own OAuth App or GitHub App. Authentication requests only identity scope (`GITHUB_OAUTH_SCOPES=read:user`, default `read:user`) and startup validation rejects repository, organization-write, admin, workflow, or wildcard scopes. The GitHub OAuth `access_token` is used once to read `/user` (keyed by immutable numeric `id`), then immediately discarded and never persisted or returned to the browser.
+
+### Registering the platform-owned GitHub OAuth App (Developer / Operator Setup)
+1. Open GitHub Settings -> **Developer settings** -> **OAuth Apps** -> **New OAuth App** (platform-owner account or GitHub organization).
+2. Set **Application name** (e.g., `CloudPilot`).
+3. Set **Homepage URL**:
+   - Local Vite dev: `http://localhost:5173`
+   - Production: `https://<your-cloudpilot-domain>`
+4. Set **Authorization callback URL**:
+   - Local Vite dev (recommended same-origin via Vite `/api` proxy): `http://localhost:5173/api/v1/auth/github/callback`
+   - Production: `https://<your-cloudpilot-domain>/api/v1/auth/github/callback`
+5. Generate a Client Secret and configure backend-only environment variables (`phase-08/.env`):
+   - `GITHUB_OAUTH_CLIENT_ID=<client id>`
+   - `GITHUB_OAUTH_CLIENT_SECRET=<client secret>` (backend-only; never expose in `frontend/.env*`)
+   - `GITHUB_OAUTH_CALLBACK_URL=http://localhost:5173/api/v1/auth/github/callback`
+   - `GITHUB_OAUTH_SCOPES=read:user`
+   - `CLOUDPILOT_GITHUB_PROVISIONING_ENABLED=true` (when self-service signup for new GitHub accounts should be permitted; defaults to `false` so unknown GitHub accounts are rejected with `registration_disabled`)
+   - `CLOUDPILOT_FRONTEND_URL=http://localhost:5173`
+   - `CLOUDPILOT_ALLOWED_ORIGINS=http://localhost:5173`
+   - `CLOUDPILOT_COOKIE_SECURE=false` for local HTTP `localhost`, or `true` in production HTTPS (enforces `__Host-cloudpilot_session` and `Secure` attributes).
+   - `CLOUDPILOT_SESSION_TTL_SECONDS=28800` (allowed range: `300` to `86400`).
+6. In `frontend/.env`, leave all `VITE_ENTRA_*` variables omitted for GitHub-only mode, or keep them configured for dual Microsoft + GitHub login.
+7. Apply canonical migration `20261201100000_phase_c_github_auth_sessions` and grant `scripts/grant-runtime-role.sql` permissions to `cloudpilot_runtime`.
+
+### Security properties
+- OAuth Web Application Flow uses PKCE (`S256`), single-use DB-persisted SHA-256 `state` (`oauth_auth_states`), and a short-lived `HttpOnly` flow-nonce cookie (`cloudpilot_oauth_tx`).
+- Each GitHub login creates a fresh cryptographic session token stored as SHA-256 `token_hash` in `auth_sessions` (`personalTenantId` isolation `gh:<uuid>` via `cloudpilot_provision_personal_tenant`).
+- Mutating endpoints require both the session cookie and matching `X-CloudPilot-CSRF` header (`cloudpilot_csrf` cookie) plus same-origin `Origin`/`Referer` validation.
+- External identities are matched strictly by `(issuer, subject)` where GitHub uses `issuer="https://github.com"` and `subject="<numeric_github_id>"`; email addresses never merge accounts across GitHub and Microsoft Entra.
+
+## Self-service GitHub repository onboarding (Phase D)
+
+Authenticated users can connect the platform-owned **GitHub App**, browse authorized repositories and branches, and import an unconfigured project directly into their workspace from `/projects` (`Import GitHub repository`) or connect an existing project from `/projects/:id`.
+
+### Platform-owned GitHub App settings vs user-login OAuth App
+- **User login OAuth App** (`GITHUB_OAUTH_CLIENT_ID` / `GITHUB_OAUTH_CLIENT_SECRET`, identity-only scope `read:user`) authenticates who the CloudPilot user is (`/api/v1/auth/github/callback`).
+- **Platform-owned GitHub App** (`GITHUB_APP_ID`, `GITHUB_APP_SLUG`, `GITHUB_APP_PRIVATE_KEY`) grants CloudPilot read access (`metadata:read`, `contents:read`) for onboarding/branch discovery and explicitly human-approved remediation PRs (`contents:write`, `pull_requests:write`).
+- On GitHub (`Settings -> Developer settings -> GitHub Apps`):
+  1. Set **Setup URL** to `http://localhost:5173/github/installations/callback` (local Vite dev) or `https://<your-cloudpilot-domain>/github/installations/callback` (production) and enable **Redirect on update** so repository selection changes redirect back automatically.
+  2. For claiming **GitHub Organization** installations by self-service GitHub-authenticated users (in addition to personal account installations, which match the verified numeric GitHub user ID automatically), enable **Request user authorization (OAuth) during installation** with Callback URL matching the Setup URL, and set `GITHUB_APP_CLIENT_ID` and `GITHUB_APP_CLIENT_SECRET` in `phase-08/.env`. CloudPilot uses the resulting user token once against `/user` and `GET /user/installations` and immediately discards it.
+  3. To enable real-time installation revocation, suspension, and repository removal synchronization, configure Webhook URL `https://<your-cloudpilot-domain>/api/v1/github/webhooks`, subscribe to `Installation` and `Installation repositories` events, and set `GITHUB_APP_WEBHOOK_SECRET` in `phase-08/.env`. Deliveries are HMAC-SHA256 verified (`X-Hub-Signature-256`) and deduplicated on `X-GitHub-Delivery`.
+- Branch selection & remediation guardrail: discovery reads live repository branches (`GET .../branches`) using `contents:read` + `metadata:read` and persists `selected_branch` and `default_branch` on `project_github_repositories`. Onboarding discovery reads the selected branch cleanly (failing closed with HTTP `409` if deleted or renamed rather than silently falling back), while automated remediation proposal creation/approval explicitly rejects non-default branch bindings until multi-branch remediation support is implemented.
+- Apply canonical migration `20261201150000_phase_d_github_onboarding` and re-run `scripts/grant-runtime-role.sql` as `cloudpilot_migrator` / DBA before running `phase-08`.

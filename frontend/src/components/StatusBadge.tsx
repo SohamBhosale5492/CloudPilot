@@ -6,6 +6,8 @@ const CLASS_BY_STATUS: Record<string, string> = {
   approved: "status-completed",
   rejected: "status-failed",
   invalidated: "status-muted",
+  cancelled: "status-muted",
+  archived: "status-muted",
   running: "status-running",
   completed: "status-completed",
   failed: "status-failed",

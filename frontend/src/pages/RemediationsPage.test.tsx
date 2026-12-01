@@ -8,6 +8,7 @@ const { api } = vi.hoisted(() => ({
   api: {
     listProjects: vi.fn(),
     listRemediationProposals: vi.fn(),
+    getWorkerStatus: vi.fn(),
     retriggerRemediation: vi.fn()
   }
 }));
@@ -20,6 +21,7 @@ describe("RemediationsPage with mocked API and mocked role", () => {
   afterEach(() => cleanup());
 
   beforeEach(() => {
+    api.getWorkerStatus.mockResolvedValue({ enabled: false, state: "disabled", lastPollAt: null, observedAt: null });
     api.listProjects.mockResolvedValue({ items: [], hasMore: false });
     api.listRemediationProposals.mockRejectedValue(new ApiError("Not found", 404));
   });
@@ -29,6 +31,12 @@ describe("RemediationsPage with mocked API and mocked role", () => {
     fireEvent.click(screen.getByRole("button", { name: "Choose test project" }));
     expect(await screen.findByText(/Remediation read route unavailable/i)).toBeInTheDocument();
     expect(screen.getByText(/no empty dataset is inferred/i)).toBeInTheDocument();
+  });
+
+  it("reports the authenticated worker's idle polling state instead of a static disabled message", async () => {
+    api.getWorkerStatus.mockResolvedValue({ enabled: true, state: "idle", lastPollAt: "2026-11-27T12:00:00Z", observedAt: "2026-11-27T12:00:01Z" });
+    render(<MemoryRouter><RemediationsPage /></MemoryRouter>);
+    expect(await screen.findByText(/approved artifacts are picked up automatically/)).toBeInTheDocument();
   });
 
   it("displays persisted remediation proposals including pending_approval without legacy retrigger actions", async () => {

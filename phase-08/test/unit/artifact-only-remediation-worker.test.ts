@@ -191,3 +191,144 @@ test("adapter source has no legacy execution, mutable repository, or global-toke
     assert.equal(source.includes(forbidden), false, `adapter must not reference ${forbidden}`);
   }
 });
+
+test("pause prevents new claims and resume allows claims again", async () => {
+  let claims = 0;
+  let reaps = 0;
+  let executed = 0;
+  let notifyExecuted!: () => void;
+  const done = new Promise<void>((resolve) => { notifyExecuted = resolve; });
+
+  const worker = new ArtifactOnlyRemediationWorker(
+    {
+      async reclaimExpiredLeases() { reaps++; },
+      async claimNextPending(workerId: string) {
+        claims++;
+        return claims === 1 ? { ...lease, workerId } : null;
+      },
+      async renewLease() { return true; }
+    },
+    {
+      async execute() {
+        executed++;
+        notifyExecuted();
+        return published;
+      }
+    },
+    { pollIntervalMs: 5, heartbeatIntervalMs: 20, leaseDurationMs: 200, executionTimeoutMs: 500 }
+  );
+
+  worker.pause();
+  assert.equal(worker.isPaused, true);
+  assert.equal(worker.isDraining, false);
+  worker.start("pause-worker");
+
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.ok(reaps >= 1);
+  assert.equal(claims, 0, "paused worker must not claim jobs");
+  assert.equal(executed, 0);
+
+  worker.resume();
+  assert.equal(worker.isPaused, false);
+  await Promise.race([done, new Promise<never>((_, reject) => setTimeout(() => reject(new Error("resume did not claim")), 1_000))]);
+  await worker.stop();
+  assert.equal(executed, 1);
+});
+
+test("drain prevents new claims, keeps lease heartbeat active, and lets an active job finish", async () => {
+  let claims = 0;
+  let renewals = 0;
+  let signalAbortedDuringWork = false;
+  let markStarted!: () => void;
+  let finishExecution!: () => void;
+  const started = new Promise<void>((resolve) => { markStarted = resolve; });
+  const allowFinish = new Promise<void>((resolve) => { finishExecution = resolve; });
+
+  const worker = new ArtifactOnlyRemediationWorker(
+    {
+      async reclaimExpiredLeases() {},
+      async claimNextPending(workerId: string) {
+        claims++;
+        return claims === 1 ? { ...lease, workerId } : { ...lease, id: "remediation-2", workerId };
+      },
+      async renewLease() {
+        renewals++;
+        return true;
+      }
+    },
+    {
+      async execute(_received, signal) {
+        markStarted();
+        await allowFinish;
+        signalAbortedDuringWork = Boolean(signal?.aborted);
+        return published;
+      }
+    },
+    { pollIntervalMs: 5, heartbeatIntervalMs: 10, leaseDurationMs: 200, executionTimeoutMs: 1_000, drainTimeoutMs: 1_000 }
+  );
+
+  worker.start("drain-worker");
+  await started;
+
+  const drainPromise = worker.drain();
+  assert.equal(worker.isDraining, true);
+  worker.resume();
+  assert.equal(worker.isDraining, true, "resume cannot undo draining");
+
+  // Wait long enough for multiple heartbeats while active job is still running
+  await new Promise((resolve) => setTimeout(resolve, 45));
+  assert.ok(renewals >= 2, `expected active heartbeat renewals during drain, got ${renewals}`);
+  assert.equal(claims, 1, "draining worker must not claim a second job");
+
+  finishExecution();
+  await drainPromise;
+  assert.equal(signalAbortedDuringWork, false, "graceful drain must not abort in-flight execution");
+  assert.equal(claims, 1);
+});
+
+test("stop performs bounded graceful drain and drain timeout aborts unfinished execution safely without retry", async () => {
+  let invocations = 0;
+  let observedAborted = false;
+  let markStarted!: () => void;
+  const started = new Promise<void>((resolve) => { markStarted = resolve; });
+
+  const worker = new ArtifactOnlyRemediationWorker(
+    {
+      async reclaimExpiredLeases() {},
+      async claimNextPending(workerId: string) {
+        return invocations === 0 ? { ...lease, workerId } : null;
+      },
+      async renewLease() { return true; }
+    },
+    {
+      async execute(_received, signal) {
+        invocations++;
+        markStarted();
+        return await new Promise<ArtifactOnlyExecutionOutcome>((resolve) => {
+          if (signal?.aborted) {
+            observedAborted = true;
+            resolve(outcome("manual_review"));
+          } else {
+            signal?.addEventListener("abort", () => {
+              observedAborted = true;
+              resolve(outcome("manual_review"));
+            }, { once: true });
+          }
+        });
+      }
+    },
+    { pollIntervalMs: 5, heartbeatIntervalMs: 20, leaseDurationMs: 200, executionTimeoutMs: 2_000, drainTimeoutMs: 30 }
+  );
+
+  worker.start("timeout-drain-worker");
+  await started;
+  await worker.stop();
+
+  assert.equal(observedAborted, true, "drain timeout must cooperatively abort unfinished execution");
+  assert.equal(invocations, 1, "unfinished execution must never be retried during drain");
+  assert.throws(() => new ArtifactOnlyRemediationWorker(
+    { async renewLease() { return true; } },
+    { async execute() { return published; } },
+    { drainTimeoutMs: 0 }
+  ), /drainTimeoutMs/);
+});

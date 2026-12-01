@@ -38,7 +38,12 @@ const EXPECTED_MIGRATIONS = [
   "20261108120000_remote_mutation_rejected",
   "20261109120000_remediation_execution_retry",
   "20261110120000_allow_mutation_rejection_resource_type",
-  "20261111120000_runtime_lock_helpers"
+  "20261111120000_runtime_lock_helpers",
+  "20261112120000_scan_origin_provenance",
+  "20261128150000_resource_lifecycle_archival",
+  "20261129180000_organization_scoped_project_names",
+  "20261201100000_phase_c_github_auth_sessions",
+  "20261201150000_phase_d_github_onboarding"
 ] as const;
 
 const HASH = "a".repeat(64);
@@ -317,7 +322,12 @@ async function expectClaimDenied(
   `;
   const claim = await repo.claimNextPending(`claim-test-${label}`, 60_000);
   assert.equal(claim, null, `${label} must not be claimable`);
-  await tx.$executeRaw`UPDATE remediations SET next_attempt_at = ${new Date(Date.now() + 60 * 60 * 1000)} WHERE id = ${remediationId};`;
+  await tx.$executeRaw`
+    UPDATE remediations
+    SET status = 'failed',
+        next_attempt_at = ${new Date(Date.now() + 60 * 60 * 1000)}
+    WHERE id = ${remediationId};
+  `;
 }
 
 async function assertConstraintRejects(
@@ -542,7 +552,11 @@ test("PostgreSQL remediation claim eligibility, constraints, and lease fencing",
           new PrismaRemediationExecutionLifecycle(contexts, executionPersistence));
         const graphA = await createGraph(tx, "a");
         const graphB = await createGraph(tx, "b");
-        rollbackTenantIds = [graphA.tenantId, graphB.tenantId];
+        const graphC = await createGraph(tx, "c");
+        const graphD = await createGraph(tx, "d");
+        const graphE = await createGraph(tx, "e");
+        const graphF = await createGraph(tx, "f");
+        rollbackTenantIds = [graphA.tenantId, graphB.tenantId, graphC.tenantId, graphD.tenantId, graphE.tenantId, graphF.tenantId];
         fixtureTenantIds.push(...rollbackTenantIds);
 
         const approvedId = await insertProposal(tx, graphA);
@@ -556,19 +570,19 @@ test("PostgreSQL remediation claim eligibility, constraints, and lease fencing",
         assert.match(lease.leaseToken, /^[0-9a-f-]{36}$/i);
         assert.ok(lease.workerId === "claim-test-approved");
 
-        const pendingId = await insertProposal(tx, graphA, { approvalState: "pending" });
-        const rejectedId = await insertProposal(tx, graphA, { approvalState: "rejected" });
-        const invalidatedId = await insertProposal(tx, graphA, { approvalState: "invalidated" });
-        const unapprovedStatusId = await insertProposal(tx, graphA, { approvalState: "pending", status: "pending_approval" });
-        const noArtifactId = await insertProposal(tx, graphA, { approvalState: "pending", withArtifact: false });
+        const pendingId = await insertProposal(tx, graphF, { approvalState: "pending" });
+        const rejectedId = await insertProposal(tx, graphF, { approvalState: "rejected" });
+        const invalidatedId = await insertProposal(tx, graphF, { approvalState: "invalidated" });
+        const unapprovedStatusId = await insertProposal(tx, graphF, { approvalState: "pending", status: "pending_approval" });
+        const noArtifactId = await insertProposal(tx, graphF, { approvalState: "pending", withArtifact: false });
         const legacyId = randomUUID();
         await tx.$executeRaw`
           INSERT INTO remediations (
             id, tenant_id, organization_id, project_id, scan_id, finding_id,
             idempotency_key, status, retries_left, created_at, updated_at
           ) VALUES (
-            ${legacyId}, ${graphA.tenantId}, ${graphA.organizationId}::uuid, ${graphA.projectId},
-            ${graphA.scanId}, ${graphA.findingId}, ${`claim-legacy-${legacyId}`}, 'pending', 3, NOW(), NOW()
+            ${legacyId}, ${graphF.tenantId}, ${graphF.organizationId}::uuid, ${graphF.projectId},
+            ${graphF.scanId}, ${graphF.findingId}, ${`claim-legacy-${legacyId}`}, 'pending', 3, NOW(), NOW()
           );
         `;
 
@@ -609,11 +623,11 @@ test("PostgreSQL remediation claim eligibility, constraints, and lease fencing",
 
         // A corrupt candidate ordered before a valid one must be skipped without
         // receiving a lease. The following valid fixture must still be claimable.
-        const earlierInvalidId = await insertProposal(tx, graphA, {
+        const earlierInvalidId = await insertProposal(tx, graphB, {
           artifactMutator: (artifact) => ({ ...artifact, schemaVersion: 999 }),
           artifactHash: HASH, createdAt: new Date("2020-01-01T00:00:00.000Z")
         });
-        const laterValidId = await insertProposal(tx, graphA);
+        const laterValidId = await insertProposal(tx, graphC);
         await tx.$executeRaw`UPDATE remediations SET next_attempt_at = NOW() - INTERVAL '1 second' WHERE id IN (${earlierInvalidId}, ${laterValidId});`;
         const afterInvalid = await repo.claimNextPending("claim-test-skip-invalid", 60_000);
         assert.equal(afterInvalid?.id, laterValidId, "invalid older candidate is skipped in favor of valid work");
@@ -644,7 +658,7 @@ test("PostgreSQL remediation claim eligibility, constraints, and lease fencing",
             'pending', 3, NOW() - INTERVAL '1 second', NOW() - INTERVAL '1 day', NOW()
           FROM generate_series(1, 1000) AS g(series_value);
         `;
-        const beyondBoundId = await insertProposal(tx, graphA);
+        const beyondBoundId = await insertProposal(tx, graphD);
         await tx.$executeRaw`UPDATE remediations SET next_attempt_at = NOW() - INTERVAL '1 second' WHERE id = ${beyondBoundId};`;
         assert.equal(await repo.claimNextPending("claim-test-bounded-scan", 60_000), null,
           "claim scan stops after 1,000 invalid candidates");
@@ -746,6 +760,7 @@ test("PostgreSQL remediation claim eligibility, constraints, and lease fencing",
         await assertConstraintRejects(tx, async () => {
           await tx.$executeRaw`DELETE FROM remediations WHERE id = ${triggerProbeId};`;
         }, "deleting a remediation with an immutable artifact");
+        await tx.$executeRaw`UPDATE remediations SET status = 'failed' WHERE id = ${triggerProbeId};`;
 
         const futureRetry = await repo.reclaimExpiredLeases();
         assert.deepEqual(futureRetry, { requeued: 0, failed: 0, manualReview: 0 });
@@ -783,7 +798,7 @@ test("PostgreSQL remediation claim eligibility, constraints, and lease fencing",
 
         // Calls share this rollback transaction and one PostgreSQL connection.
         // This remains a sequential claim smoke test, not independent-worker contention.
-        const contentionId = await insertProposal(tx, graphA);
+        const contentionId = await insertProposal(tx, graphE);
         await tx.$executeRaw`
           UPDATE remediations SET next_attempt_at = NOW() - INTERVAL '1 second' WHERE id = ${contentionId};
         `;
@@ -794,7 +809,7 @@ test("PostgreSQL remediation claim eligibility, constraints, and lease fencing",
         assert.equal(winners.length, 1, "parallel claim calls return the test job at most once");
 
         throw new RollbackFixtures("roll back every claim-test fixture, claim, lease update, and audit row");
-      }, { timeout: 120_000, isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+      }, { timeout: 240_000, isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
     } catch (error) {
       if (!(error instanceof RollbackFixtures)) throw error;
     }

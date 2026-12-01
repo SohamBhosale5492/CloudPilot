@@ -30,6 +30,30 @@ describe("TelemetryTargetConfigPanel", () => {
     expect(current.prometheusBaseUrl).toBe("http://127.0.0.1:9090");
   });
 
+  it("allows configuring Loki URL, Loki service label, and Jaeger URL through structured UI controls while preserving existing targets", async () => {
+    const current = {
+      prometheusBaseUrl: "http://127.0.0.1:9090",
+      healthBaseUrl: "http://127.0.0.1:4002",
+    };
+    const onSaved = vi.fn();
+    render(<TelemetryTargetConfigPanel projectId="p1" current={current} expectedModel={null} canUpdate onSaved={onSaved} />);
+    expect(screen.getByText(/service_name \(default\)/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Edit telemetry targets" }));
+    fireEvent.change(screen.getByLabelText("Loki log backend URL"), { target: { value: "http://127.0.0.1:3100" } });
+    fireEvent.change(screen.getByLabelText("Loki service label"), { target: { value: "service" } });
+    fireEvent.change(screen.getByLabelText("Jaeger trace backend URL"), { target: { value: "http://127.0.0.1:16686" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save telemetry targets" }));
+    await waitFor(() => expect(api.saveProjectTargetConfig).toHaveBeenCalledTimes(1));
+    expect(api.saveProjectTargetConfig).toHaveBeenCalledWith("p1", {
+      prometheusBaseUrl: "http://127.0.0.1:9090",
+      healthBaseUrl: "http://127.0.0.1:4002",
+      logBackendUrl: "http://127.0.0.1:3100",
+      logServiceLabel: "service",
+      traceBackendUrl: "http://127.0.0.1:16686",
+    });
+    expect(onSaved).toHaveBeenCalledTimes(1);
+  });
+
   it("blocks unsupported telemetry targets and does not offer editing to viewers", () => {
     render(<TelemetryTargetConfigPanel projectId="p1" current={null} expectedModel={null} canUpdate={false} onSaved={() => undefined} />);
     expect(screen.queryByRole("button", { name: "Edit telemetry targets" })).not.toBeInTheDocument();

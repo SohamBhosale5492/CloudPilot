@@ -37,6 +37,7 @@ export interface ExpectedLogRequirement {
   id: string;
   signal: "log";
   fields: string[];
+  serviceName?: string;
 }
 
 export interface ExpectedTraceRequirement {
@@ -50,6 +51,7 @@ export interface ExpectedHealthCheckRequirement {
   signal: "health";
   kind: HealthCheckKind;
   endpoint: string;
+  serviceName?: string;
 }
 
 export interface ExpectedAlertRequirement {
@@ -91,9 +93,9 @@ const REQUIRED_REQUIREMENT_GROUPS = ["metrics", "logs", "traces", "healthChecks"
 const TOP_LEVEL_KEYS = new Set(["schemaVersion", "serviceId", "requirements"]);
 const REQUIREMENTS_KEYS = new Set(REQUIRED_REQUIREMENT_GROUPS);
 const METRIC_KEYS = new Set(["id", "signal", "metricName", "dimensions"]);
-const LOG_KEYS = new Set(["id", "signal", "fields"]);
+const LOG_KEYS = new Set(["id", "signal", "fields", "serviceName"]);
 const TRACE_KEYS = new Set(["id", "signal", "serviceName"]);
-const HEALTH_KEYS = new Set(["id", "signal", "kind", "endpoint"]);
+const HEALTH_KEYS = new Set(["id", "signal", "kind", "endpoint", "serviceName"]);
 const ALERT_KEYS = new Set(["id", "signal", "associatedSignal", "condition", "severity"]);
 const ALERT_SIGNALS = new Set<AlertSignal>(["metric", "log", "trace", "health"]);
 const ALERT_SEVERITIES = new Set<AlertSeverity>(["warning", "critical"]);
@@ -218,6 +220,13 @@ function normalizeLogs(values: unknown[], diagnostics: ExpectedObservabilityDiag
     validateSignal(value.signal, "log", `${path}.signal`, diagnostics);
     validateNonEmptyString(value.id, `${path}.id`, "Log id must be a non-empty string.", diagnostics);
     validateStringArray(value.fields, `${path}.fields`, "fields must be an array of non-empty strings.", diagnostics);
+    if (value.serviceName !== undefined) {
+      validateNonEmptyString(value.serviceName, `${path}.serviceName`, "serviceName must be a non-empty string.", diagnostics);
+      if (typeof value.serviceName === "string" && value.serviceName.trim().length > 0 &&
+          (value.serviceName.trim().length > 200 || !/^[a-zA-Z0-9._\-]+$/.test(value.serviceName.trim()))) {
+        diagnostics.push(invalidField(`${path}.serviceName`, "serviceName must contain only safe identifier characters."));
+      }
+    }
 
     if (hasDiagnosticsForPath(path, diagnostics)) {
       return [];
@@ -225,11 +234,13 @@ function normalizeLogs(values: unknown[], diagnostics: ExpectedObservabilityDiag
 
     const id = value.id as string;
     const fields = value.fields as string[];
+    const serviceName = typeof value.serviceName === "string" ? value.serviceName.trim() : undefined;
 
     return [{
       id,
       signal: "log",
-      fields: sortedUnique(fields)
+      fields: sortedUnique(fields),
+      ...(serviceName ? { serviceName } : {})
     }];
   });
 }
@@ -276,6 +287,13 @@ function normalizeHealthChecks(values: unknown[], diagnostics: ExpectedObservabi
     validateSignal(value.signal, "health", `${path}.signal`, diagnostics);
     validateNonEmptyString(value.id, `${path}.id`, "Health check id must be a non-empty string.", diagnostics);
     validateNonEmptyString(value.endpoint, `${path}.endpoint`, "endpoint must be a non-empty string.", diagnostics);
+    if (value.serviceName !== undefined) {
+      validateNonEmptyString(value.serviceName, `${path}.serviceName`, "serviceName must be a non-empty string.", diagnostics);
+      if (typeof value.serviceName === "string" && value.serviceName.trim().length > 0 &&
+          (value.serviceName.trim().length > 200 || !/^[a-zA-Z0-9._\-]+$/.test(value.serviceName.trim()))) {
+        diagnostics.push(invalidField(`${path}.serviceName`, "serviceName must contain only safe identifier characters."));
+      }
+    }
 
     if (value.kind !== "http") {
       diagnostics.push(unsupportedValue(`${path}.kind`, "Only http health checks are supported in this schema version."));
@@ -287,12 +305,14 @@ function normalizeHealthChecks(values: unknown[], diagnostics: ExpectedObservabi
 
     const id = value.id as string;
     const endpoint = value.endpoint as string;
+    const serviceName = typeof value.serviceName === "string" ? value.serviceName.trim() : undefined;
 
     return [{
       id,
       signal: "health",
       kind: "http",
-      endpoint
+      endpoint,
+      ...(serviceName ? { serviceName } : {})
     }];
   });
 }

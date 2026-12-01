@@ -47,9 +47,9 @@ describe("API client", () => {
     };
     const targetConfig = { prometheusBaseUrl: "http://127.0.0.1:9090" };
 
-    await api.createProject({ name: "Demo", expectedModel, targetConfig });
+    await api.createProject({ organizationId: "org-1", name: "Demo", expectedModel, targetConfig });
 
-    expect(requestUrl).toBe("/api/v1/projects");
+    expect(requestUrl).toBe("/api/v1/organizations/org-1/projects");
     expect(requestBody).toEqual({ name: "Demo", expectedModel, targetConfig });
   });
 

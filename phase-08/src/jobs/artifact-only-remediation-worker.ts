@@ -12,6 +12,7 @@ export interface ArtifactOnlyRemediationWorkerOptions {
   readonly heartbeatIntervalMs?: number;
   readonly leaseDurationMs?: number;
   readonly executionTimeoutMs?: number;
+  readonly drainTimeoutMs?: number;
   readonly pollIntervalMs?: number;
   readonly autoStart?: boolean;
   readonly onError?: (stage: "reap" | "claim" | "execute") => void;
@@ -19,9 +20,11 @@ export interface ArtifactOnlyRemediationWorkerOptions {
 
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 15_000;
 const DEFAULT_EXECUTION_TIMEOUT_MS = 5 * 60_000;
+const DEFAULT_DRAIN_TIMEOUT_MS = 30_000;
 const MAX_HEARTBEAT_INTERVAL_MS = 60_000;
 const MAX_LEASE_DURATION_MS = 5 * 60_000;
 const MAX_EXECUTION_TIMEOUT_MS = 15 * 60_000;
+const MAX_DRAIN_TIMEOUT_MS = 15 * 60_000;
 const DEFAULT_POLL_INTERVAL_MS = 2_000;
 const MAX_POLL_INTERVAL_MS = 60_000;
 
@@ -35,11 +38,18 @@ export class ArtifactOnlyRemediationWorker {
   private readonly heartbeatIntervalMs: number;
   private readonly leaseDurationMs: number;
   private readonly executionTimeoutMs: number;
+  private readonly drainTimeoutMs: number;
   private readonly pollIntervalMs: number;
   private readonly onError: ArtifactOnlyRemediationWorkerOptions["onError"];
+  private paused = false;
+  private draining = false;
   private runTask: Promise<void> | null = null;
-  private stopController: AbortController | null = null;
+  private drainTask: Promise<void> | null = null;
+  private pollController: AbortController | null = null;
+  private executionController: AbortController | null = null;
   private activeExecution: Promise<unknown> | null = null;
+  private state: "idle" | "polling" | "executing" | "error" | "draining" = "idle";
+  private pollAt: Date | null = null;
 
   constructor(
     private readonly leaseStore: ArtifactOnlyLeaseHeartbeat,
@@ -55,11 +65,36 @@ export class ArtifactOnlyRemediationWorker {
       "leaseDurationMs", MAX_LEASE_DURATION_MS);
     this.executionTimeoutMs = boundedDuration(options.executionTimeoutMs ?? DEFAULT_EXECUTION_TIMEOUT_MS,
       "executionTimeoutMs", MAX_EXECUTION_TIMEOUT_MS);
+    this.drainTimeoutMs = boundedDuration(options.drainTimeoutMs ?? DEFAULT_DRAIN_TIMEOUT_MS,
+      "drainTimeoutMs", MAX_DRAIN_TIMEOUT_MS);
     this.pollIntervalMs = boundedDuration(options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS,
       "pollIntervalMs", MAX_POLL_INTERVAL_MS);
     this.onError = options.onError;
     if (this.heartbeatIntervalMs >= this.leaseDurationMs) {
       throw new Error("heartbeatIntervalMs must be shorter than leaseDurationMs.");
+    }
+  }
+
+  get isPaused(): boolean {
+    return this.paused;
+  }
+
+  get isDraining(): boolean {
+    return this.draining;
+  }
+
+  get operationalState(): string { return this.state; }
+  get lastPollAt(): Date | null { return this.pollAt; }
+
+  /** Prevents claiming new remediation jobs without aborting any active execution. */
+  pause(): void {
+    this.paused = true;
+  }
+
+  /** Allows claiming new remediation jobs again unless the worker is draining. */
+  resume(): void {
+    if (!this.draining) {
+      this.paused = false;
     }
   }
 
@@ -70,43 +105,94 @@ export class ArtifactOnlyRemediationWorker {
       throw new Error("Durable claim and expiry lifecycle are required to start the remediation worker.");
     }
     if (this.runTask) return;
-    this.stopController = new AbortController();
-    this.runTask = this.runLoop(workerId, this.stopController.signal).finally(() => {
+    this.draining = false;
+    this.drainTask = null;
+    this.pollController = new AbortController();
+    this.executionController = new AbortController();
+    this.runTask = this.runLoop(workerId, this.pollController.signal, this.executionController.signal).finally(() => {
       this.runTask = null;
-      this.stopController = null;
+      this.pollController = null;
+      this.executionController = null;
     });
   }
 
-  /** Stops polling, aborts cooperative execution, then waits for in-flight work to settle. */
-  async stop(): Promise<void> {
-    this.stopController?.abort(new Error("worker_stopping"));
-    const current = this.runTask;
-    if (current) await current;
-    if (this.activeExecution) await Promise.allSettled([this.activeExecution]);
+  /**
+   * Stops claiming new jobs and waits up to timeoutMs for any active execution
+   * to complete with its heartbeat intact. If the drain deadline expires while
+   * work is still running, cooperative abort is signaled and settlement is awaited.
+   */
+  drain(timeoutMs?: number): Promise<void> {
+    const boundMs = timeoutMs === undefined
+      ? this.drainTimeoutMs
+      : boundedDuration(timeoutMs, "drainTimeoutMs", MAX_DRAIN_TIMEOUT_MS);
+    if (this.drainTask) return this.drainTask;
+    this.draining = true;
+    this.state = "draining";
+    this.pollController?.abort(new Error("worker_draining"));
+
+    const currentRun = this.runTask;
+    const currentExecution = this.activeExecution;
+    if (!currentRun && !currentExecution) {
+      this.drainTask = Promise.resolve();
+      return this.drainTask;
+    }
+
+    const work = Promise.allSettled([currentRun, currentExecution].filter(Boolean));
+    this.drainTask = (async () => {
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      let timedOut = false;
+      const timeoutPromise = new Promise<void>((resolve) => {
+        timer = setTimeout(() => {
+          timedOut = true;
+          resolve();
+        }, boundMs);
+      });
+      await Promise.race([work, timeoutPromise]);
+      if (timer) clearTimeout(timer);
+      if (timedOut) {
+        this.executionController?.abort(new Error("drain_timeout"));
+        await work;
+      }
+    })();
+    return this.drainTask;
   }
 
-  private async runLoop(workerId: string, signal: AbortSignal): Promise<void> {
-    while (!signal.aborted) {
+  /** Performs bounded graceful drain before final shutdown. */
+  async stop(): Promise<void> {
+    await this.drain();
+  }
+
+  private async runLoop(workerId: string, pollSignal: AbortSignal, executionSignal: AbortSignal): Promise<void> {
+    while (!pollSignal.aborted) {
       let stage: "reap" | "claim" | "execute" = "reap";
       try {
+        this.state = "polling";
         // Expiry settlement remains inside the authoritative execution lifecycle.
         await this.leaseStore.reclaimExpiredLeases!();
-        if (signal.aborted) break;
+        if (pollSignal.aborted) break;
+        if (this.paused || this.draining) {
+          await delay(this.pollIntervalMs, pollSignal);
+          continue;
+        }
         stage = "claim";
         const lease = await this.leaseStore.claimNextPending!(workerId, this.leaseDurationMs);
-        if (signal.aborted) break; // A claim in flight during shutdown expires through the durable reaper.
+        this.pollAt = new Date();
+        if (executionSignal.aborted) break; // Drain timeout expired; durable reaper handles any claimed lease.
         if (!lease) {
-          await delay(this.pollIntervalMs, signal);
+          this.state = "idle";
+          await delay(this.pollIntervalMs, pollSignal);
           continue;
         }
         stage = "execute";
-        this.activeExecution = this.executeClaimedLease(lease, signal);
+        this.state = "executing";
+        this.activeExecution = this.executeClaimedLease(lease, executionSignal);
         await this.activeExecution;
         this.activeExecution = null;
       } catch {
+        this.state = "error";
         this.activeExecution = null;
         try { this.onError?.(stage); } catch { /* Diagnostics cannot affect lease safety. */ }
-        if (!signal.aborted) await delay(this.pollIntervalMs, signal);
+        if (!pollSignal.aborted) await delay(this.pollIntervalMs, pollSignal);
       }
     }
   }

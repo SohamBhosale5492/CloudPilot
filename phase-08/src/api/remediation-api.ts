@@ -3,11 +3,12 @@ import type {
   AuthenticatedRouteContext,
   AuthenticatedRouteExtension
 } from "../../../phase-06/src/api/server.js";
-import { hasPermission } from "../../../phase-06/src/rbac/guard.js";
+import { hasRoutePermission } from "../../../phase-06/src/rbac/guard.js";
 import {
   RemediationApiError,
   RemediationApiStore
 } from "./remediation-api-repo.js";
+import { WorkspaceAuthorizationError, type PrismaWorkspaceAuthorizationService } from "../organizations/workspace-authorization.js";
 
 export interface RemediationWorkScheduler {
   triggerPoll(): void;
@@ -81,8 +82,13 @@ function sendProblem(context: AuthenticatedRouteContext, error: unknown): void {
 export class RemediationApiRoutes implements AuthenticatedRouteExtension {
   constructor(
     private readonly store: RemediationApiStore,
-    private readonly scheduler: RemediationWorkScheduler
-  ) {}
+    private readonly scheduler: RemediationWorkScheduler,
+    private readonly workspaceAuth?: Pick<PrismaWorkspaceAuthorizationService, "authorizeProject" | "authorizeRemediation">
+  ) {
+    if (process.env.NODE_ENV === "production" && !this.workspaceAuth) {
+      throw new Error("WorkspaceAuthorizer is required for RemediationApiRoutes in production.");
+    }
+  }
 
   async initialize(): Promise<void> {
     await this.scheduler.initialize?.();
@@ -119,7 +125,7 @@ export class RemediationApiRoutes implements AuthenticatedRouteExtension {
   }
 
   private async create(context: AuthenticatedRouteContext, _projectId: string): Promise<boolean> {
-    if (!hasPermission(context.identity, "remediation:create")) {
+    if (!hasRoutePermission(context.identity, "remediation:create", Boolean(this.workspaceAuth))) {
       context.sendJson(403, { error: "Forbidden: insufficient permissions." });
       return true;
     }
@@ -133,7 +139,7 @@ export class RemediationApiRoutes implements AuthenticatedRouteExtension {
   }
 
   private async list(context: AuthenticatedRouteContext, projectId: string): Promise<boolean> {
-    if (!hasPermission(context.identity, "remediation:read")) {
+    if (!hasRoutePermission(context.identity, "remediation:read", Boolean(this.workspaceAuth))) {
       context.sendJson(403, { error: "Forbidden: insufficient permissions." });
       return true;
     }
@@ -143,6 +149,9 @@ export class RemediationApiRoutes implements AuthenticatedRouteExtension {
       return true;
     }
     try {
+      if (this.workspaceAuth) {
+        await this.workspaceAuth.authorizeProject(context.identity, projectId, "remediation:read");
+      }
       const page = await this.store.listByProject(context.identity.tenantId, projectId, options);
       context.sendJson(200, {
         items: page.items.map(publicRecord),
@@ -150,15 +159,30 @@ export class RemediationApiRoutes implements AuthenticatedRouteExtension {
         hasMore: page.hasMore
       });
     } catch (error) {
+      if (error instanceof WorkspaceAuthorizationError) {
+        context.sendJson(error.statusCode, { error: error.message });
+        return true;
+      }
       sendProblem(context, error);
     }
     return true;
   }
 
   private async get(context: AuthenticatedRouteContext, remediationId: string): Promise<boolean> {
-    if (!hasPermission(context.identity, "remediation:read")) {
+    if (!hasRoutePermission(context.identity, "remediation:read", Boolean(this.workspaceAuth))) {
       context.sendJson(403, { error: "Forbidden: insufficient permissions." });
       return true;
+    }
+    try {
+      if (this.workspaceAuth) {
+        await this.workspaceAuth.authorizeRemediation(context.identity, remediationId, "remediation:read");
+      }
+    } catch (error) {
+      if (error instanceof WorkspaceAuthorizationError) {
+        context.sendJson(error.statusCode, { error: error.message });
+        return true;
+      }
+      throw error;
     }
     const remediation = await this.store.getById(context.identity.tenantId, remediationId);
     if (!remediation) {
@@ -170,7 +194,7 @@ export class RemediationApiRoutes implements AuthenticatedRouteExtension {
   }
 
   private async retrigger(context: AuthenticatedRouteContext, _remediationId: string): Promise<boolean> {
-    if (!hasPermission(context.identity, "remediation:create")) {
+    if (!hasRoutePermission(context.identity, "remediation:create", Boolean(this.workspaceAuth))) {
       context.sendJson(403, { error: "Forbidden: insufficient permissions." });
       return true;
     }

@@ -12,7 +12,7 @@ function isNotFoundError(cause: unknown): boolean {
   return Boolean(cause && typeof cause === "object" && "status" in cause && (cause as { status?: unknown }).status === 404);
 }
 
-export function OrganizationGitHubBindingPanel({ projectId }: { projectId: string }) {
+export function OrganizationGitHubBindingPanel({ projectId, readOnly = false }: { projectId: string; readOnly?: boolean }) {
   const api = useApi();
   const [organizations, setOrganizations] = useState<Organization[]>([]);
   const [organizationsLoading, setOrganizationsLoading] = useState(true);
@@ -24,9 +24,21 @@ export function OrganizationGitHubBindingPanel({ projectId }: { projectId: strin
   const [installationId, setInstallationId] = useState("");
   const [repositories, setRepositories] = useState<Repository[]>([]);
   const [repositoryId, setRepositoryId] = useState("");
+  const [branches, setBranches] = useState<Array<{ name: string; isDefault: boolean; protected: boolean }>>([]);
+  const [selectedBranch, setSelectedBranch] = useState("");
+  const [branchesLoading, setBranchesLoading] = useState(false);
   const [repositoryPage, setRepositoryPage] = useState(1);
   const [hasNextPage, setHasNextPage] = useState(false);
-  const [binding, setBinding] = useState<{ id: string; installationRecordId: string; repositoryId: string; owner: string; name: string; status: string } | null>(null);
+  const [binding, setBinding] = useState<{
+    id: string;
+    installationRecordId: string;
+    repositoryId: string;
+    owner: string;
+    name: string;
+    selectedBranch?: string | null;
+    defaultBranch?: string | null;
+    status: string;
+  } | null>(null);
   const [needsAdoption, setNeedsAdoption] = useState(false);
   const [pendingAdoptionId, setPendingAdoptionId] = useState<string | null>(null);
   const [adoptingProject, setAdoptingProject] = useState(false);
@@ -35,7 +47,7 @@ export function OrganizationGitHubBindingPanel({ projectId }: { projectId: strin
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const organization = organizations.find((item) => item.id === organizationId);
-  const canManage = organization?.role === "owner" || organization?.role === "admin";
+  const canManage = !readOnly && (organization?.role === "owner" || organization?.role === "admin");
   const activeInstallations = installations.filter((item) => item.status === "active");
 
   useEffect(() => {
@@ -100,6 +112,34 @@ export function OrganizationGitHubBindingPanel({ projectId }: { projectId: strin
       .finally(() => { if (active) setBusy(false); });
     return () => { active = false; };
   }, [api, organizationId, installationId, repositoryPage, needsAdoption]);
+
+  useEffect(() => {
+    if (!organizationId || !installationId || !repositoryId || typeof api.listInstallationRepositoryBranches !== "function") {
+      setBranches([]);
+      setSelectedBranch("");
+      return;
+    }
+    let active = true;
+    setBranchesLoading(true);
+    void api.listInstallationRepositoryBranches(organizationId, installationId, repositoryId)
+      .then((res) => {
+        if (!active) return;
+        const list = Array.isArray(res?.branches) ? res.branches : [];
+        setBranches(list);
+        const def = list.find((b) => b.isDefault) ?? list.find((b) => b.name === res?.defaultBranch) ?? list[0];
+        setSelectedBranch(def?.name ?? "");
+      })
+      .catch(() => {
+        if (active) {
+          setBranches([]);
+          setSelectedBranch("");
+        }
+      })
+      .finally(() => {
+        if (active) setBranchesLoading(false);
+      });
+    return () => { active = false; };
+  }, [api, organizationId, installationId, repositoryId]);
 
   async function createOrganization(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -172,7 +212,17 @@ export function OrganizationGitHubBindingPanel({ projectId }: { projectId: strin
     if (!organizationId || !installationId || !repositoryId || !canManage || needsAdoption) return;
     setBusy(true); setError(null); setNotice(null);
     try {
-      await api.bindOrganizationProjectRepository(organizationId, projectId, installationId, repositoryId);
+      if (selectedBranch) {
+        await api.bindOrganizationProjectRepository(
+          organizationId,
+          projectId,
+          installationId,
+          repositoryId,
+          selectedBranch
+        );
+      } else {
+        await api.bindOrganizationProjectRepository(organizationId, projectId, installationId, repositoryId);
+      }
       const current = await api.getOrganizationProjectBinding(organizationId, projectId);
       setBinding(current.binding); setNotice("The organization-scoped repository binding is active and verified.");
     } catch (cause) { setError(getErrorMessage(cause)); }
@@ -223,7 +273,14 @@ export function OrganizationGitHubBindingPanel({ projectId }: { projectId: strin
         {creatingOrganization ? "Creating organization…" : "Create organization"}
       </button>
     </form>}
-    {binding && <p role="status">Current binding: <strong>{binding.owner}/{binding.name}</strong> · {binding.status} · repository ID {binding.repositoryId}</p>}
+    {binding && <div className="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-3">
+      <p className="mb-0" role="status">
+        Current binding: <strong>{binding.owner}/{binding.name}</strong>
+        {binding.selectedBranch ? <> @ <code>{binding.selectedBranch}</code></> : null}
+        {" "}· {binding.status} · repository ID {binding.repositoryId}
+      </p>
+      {canManage && <button type="button" className="btn btn-sm btn-outline-danger" disabled={busy} onClick={() => void disconnect()}>{busy ? "Disconnecting…" : "Disconnect"}</button>}
+    </div>}
     {organizationId && !busy && needsAdoption && canManage && <div className="mb-3">
       <p className="text-muted mb-2">
         {pendingAdoptionId
@@ -240,7 +297,19 @@ export function OrganizationGitHubBindingPanel({ projectId }: { projectId: strin
         </button>
       )}
     </div>}
-    {organizationId && !busy && activeInstallations.length === 0 && <p className="text-muted">No active GitHub App installation is available for this organization.</p>}
+    {organizationId && !busy && activeInstallations.length === 0 && (
+      installations.some((item) => item.status === "suspended") ? (
+        <div className="alert alert-warning" role="status">
+          This organization&apos;s GitHub App installation is suspended on GitHub. Unsuspend it in GitHub settings, then reload.
+        </div>
+      ) : installations.some((item) => item.status === "revoked") ? (
+        <div className="alert alert-warning" role="status">
+          The previous GitHub App installation was revoked on GitHub. Connect GitHub App below to re-authorize repositories.
+        </div>
+      ) : (
+        <p className="text-muted">No active GitHub App installation is available for this organization.</p>
+      )
+    )}
     {canManage && organizationId && !busy && activeInstallations.length === 0 && <button type="button" className="btn btn-outline-primary mb-3"
       disabled={connectingGitHub} onClick={() => void connectGitHubApp()}>
       {connectingGitHub ? "Starting GitHub connection…" : "Connect GitHub App"}
@@ -248,24 +317,36 @@ export function OrganizationGitHubBindingPanel({ projectId }: { projectId: strin
     {canManage && activeInstallations.length > 0 && <>
       <label className="form-label" htmlFor="binding-installation">GitHub installation</label>
       <select id="binding-installation" className="form-select mb-3" value={installationId} onChange={(event) => {
-        setInstallationId(event.target.value); setRepositories([]); setRepositoryId(""); setRepositoryPage(1); setHasNextPage(false); setError(null);
+        setInstallationId(event.target.value); setRepositories([]); setRepositoryId(""); setBranches([]); setSelectedBranch(""); setRepositoryPage(1); setHasNextPage(false); setError(null);
       }}>
         <option value="">Select an installation…</option>{activeInstallations.map((item) =>
           <option key={item.id} value={item.id}>{item.accountLogin} ({item.accountType})</option>)}
       </select>
       {installationId && <>
         <label className="form-label" htmlFor="binding-repository">Repository</label>
-        <select id="binding-repository" className="form-select mb-2" value={repositoryId} onChange={(event) => setRepositoryId(event.target.value)}>
+        <select id="binding-repository" className="form-select mb-2" value={repositoryId} onChange={(event) => { setRepositoryId(event.target.value); setSelectedBranch(""); }}>
           <option value="">Select a repository…</option>{repositories.filter((item) => !item.archived && !item.disabled).map((item) =>
             <option key={item.id} value={item.id}>{item.fullName}{item.private ? " · private" : ""}</option>)}
         </select>
+        {repositoryId && branches.length > 0 && (
+          <div className="mb-2">
+            <label className="form-label" htmlFor="binding-branch">Branch</label>
+            <select id="binding-branch" className="form-select" value={selectedBranch} disabled={branchesLoading} onChange={(event) => setSelectedBranch(event.target.value)}>
+              {branches.map((branch) => (
+                <option key={branch.name} value={branch.name}>
+                  {branch.name}{branch.isDefault ? " (default)" : ""}{branch.protected ? " [protected]" : ""}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
         <div className="d-flex gap-2">
-          <button className="btn btn-primary" disabled={busy || adoptingProject || needsAdoption || !repositoryId} onClick={() => void bind()}>{busy ? "Verifying…" : "Verify and bind repository"}</button>
+          <button className="btn btn-primary" disabled={busy || adoptingProject || needsAdoption || !repositoryId || branchesLoading} onClick={() => void bind()}>{busy ? "Verifying…" : "Verify and bind repository"}</button>
           {hasNextPage && <button className="btn btn-outline-secondary" disabled={busy} onClick={() => setRepositoryPage((page) => page + 1)}>Next repositories</button>}
-          {binding && <button className="btn btn-outline-danger" disabled={busy} onClick={() => void disconnect()}>Disconnect</button>}
         </div>
       </>}
     </>}
-    {organizationId && !canManage && <p className="text-muted">Only an organization owner or admin can manage GitHub repository bindings.</p>}
+    {organizationId && readOnly && <p className="text-muted">Restore this archived project before changing its GitHub repository binding.</p>}
+    {organizationId && !readOnly && !canManage && <p className="text-muted">Only an organization owner or admin can manage GitHub repository bindings.</p>}
   </section>;
 }

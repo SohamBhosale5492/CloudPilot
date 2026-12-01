@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { remediationBranchName } from "./remediation-attempt-identity.js";
 import {
   ArtifactGitHubClientError,
   githubMutationRequestFingerprint,
@@ -87,8 +87,7 @@ export type ArtifactOnlyDraftPullRequestResult =
 
 /** Deterministic, bounded Git ref derived only from trusted proposal/artifact identity. */
 export function deriveRemediationBranchName(capability: AuthorizedArtifactGitHubCapability): string {
-  const digest = createHash("sha256").update(`${capability.proposalId}\0${capability.artifactHash}`, "utf8").digest("hex");
-  return `cloudpilot/remediation/${digest.slice(0, 40)}`;
+  return remediationBranchName(capability.proposalId, capability.artifactHash);
 }
 
 /**

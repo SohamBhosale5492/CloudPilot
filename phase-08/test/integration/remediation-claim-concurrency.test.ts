@@ -38,7 +38,12 @@ const MIGRATIONS = [
   "20261108120000_remote_mutation_rejected",
   "20261109120000_remediation_execution_retry",
   "20261110120000_allow_mutation_rejection_resource_type",
-  "20261111120000_runtime_lock_helpers"
+  "20261111120000_runtime_lock_helpers",
+  "20261112120000_scan_origin_provenance",
+  "20261128150000_resource_lifecycle_archival",
+  "20261129180000_organization_scoped_project_names",
+  "20261201100000_phase_c_github_auth_sessions",
+  "20261201150000_phase_d_github_onboarding"
 ] as const;
 
 const ARTIFACT_HASH_SEED = "a".repeat(64);

@@ -89,7 +89,7 @@ test("reports a gap when complete evidence proves the metric is missing", () => 
   assert.match(finding.reason, /violated/);
 });
 
-test("reports a gap when the matching metric is below the required boundary", () => {
+test("reports inconclusive when an existing metric is below the required boundary", () => {
   const finding = evaluate({
     requirement: {
       ...requirement,
@@ -110,8 +110,9 @@ test("reports a gap when the matching metric is below the required boundary", ()
     })
   });
 
-  assert.equal(finding.outcome, "gap");
-  assert.match(finding.observed, /aggregate value 1/);
+  assert.equal(finding.outcome, "inconclusive");
+  assert.match(finding.observed, /Existing metric detected/);
+  assert.match(finding.observed, /activity in the scan window \(1\)/);
 });
 
 test("reports unknown when telemetry evidence is unavailable", () => {
@@ -298,9 +299,9 @@ test("does not count duplicate observations of the same series twice", () => {
     })
   });
 
-  assert.equal(finding.outcome, "gap");
+  assert.equal(finding.outcome, "inconclusive");
   assert.match(finding.observed, /1 distinct matching series/);
-  assert.match(finding.observed, /aggregate value 1/);
+  assert.match(finding.observed, /activity in the scan window \(1\)/);
 });
 
 test("aggregates distinct matching series with different complete labels", () => {

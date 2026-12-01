@@ -61,6 +61,23 @@ export function hasPermission(identity: AuthenticatedIdentity | undefined | null
   return false;
 }
 
+/**
+ * Evaluates permission for legacy/JWT routes vs database-backed organization-workspace routes.
+ * Server-managed GitHub session identities carry NO global JWT roles and defer to
+ * database-backed organization authorization when workspace authorization is active.
+ */
+export function hasRoutePermission(
+  identity: AuthenticatedIdentity | undefined | null,
+  permission: Permission,
+  workspaceAuthorizerAvailable: boolean
+): boolean {
+  if (!identity) return false;
+  if (workspaceAuthorizerAvailable && identity.authProvider === "github") {
+    return true;
+  }
+  return hasPermission(identity, permission);
+}
+
 export function assertPermission(identity: AuthenticatedIdentity | undefined | null, permission: Permission): void {
   if (!hasPermission(identity, permission)) {
     const error = new Error(`Forbidden: required permission '${permission}' not granted.`);

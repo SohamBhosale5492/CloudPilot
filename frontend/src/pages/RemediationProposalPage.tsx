@@ -1,17 +1,22 @@
 import { useCallback, useEffect, useState } from "react";
-import { Link, useParams } from "react-router-dom";
+import { Link, useNavigate, useParams } from "react-router-dom";
 import { useApi } from "../api/ApiProvider";
 import { getErrorMessage } from "../api/client";
 import { ErrorState, Loading } from "../components/Feedback";
 import { PageHeading } from "../layouts/AppShell";
+import { WorkerStatusBanner } from "../components/WorkerStatusBanner";
 import type { RemediationProposal } from "../types/api";
 import { formatDate, formatJson } from "../utils/format";
 
 export function RemediationProposalPage() {
   const { proposalId = "" } = useParams();
   const api = useApi();
+  const navigate = useNavigate();
   const [state, setState] = useState<{ id: string; proposal?: RemediationProposal; error?: unknown } | null>(null);
-  const [action, setAction] = useState<"prepare" | "approve" | "reject" | null>(null);
+  type ProposalAction = "prepare" | "approve" | "reject" | "recover" | "reconcile" | "replace" | "cancel" | "archive" | "restore";
+  const [action, setAction] = useState<ProposalAction | null>(null);
+  const [confirmCancel, setConfirmCancel] = useState(false);
+  const [reviewed, setReviewed] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const current = state?.id === proposalId ? state : null;
 
@@ -27,15 +32,36 @@ export function RemediationProposalPage() {
     return () => controller.abort();
   }, [api, proposalId]);
 
-  async function runAction(next: "prepare" | "approve" | "reject") {
+  async function runAction(next: ProposalAction) {
     setAction(next); setMessage(null);
     try {
-      if (next === "prepare") {
+      if (next === "replace") {
+        const result = await api.createReplacementRemediation(proposalId);
+        navigate(`/proposals/${encodeURIComponent(result.proposal.id)}`);
+        return;
+      }
+      if (next === "recover" || next === "reconcile") {
+        if (!proposal?.execution?.id) throw new Error("Execution identifier unavailable.");
+        if (next === "recover") await api.recoverExpiredExecution(proposal.execution.id);
+        else await api.reconcileExecutionAsFailed(proposal.execution.id);
+        setReviewed(false);
+        setMessage(next === "recover" ? "Execution moved to manual review." : "Execution recorded as failed after review.");
+      } else if (next === "prepare") {
         const result = await api.prepareRemediationArtifact(proposalId);
         setMessage(`Artifact ${result.replayed ? "already prepared" : "prepared"}: ${result.artifactHash}`);
+      } else if (next === "cancel") {
+        await api.cancelRemediationProposal(proposalId);
+        setConfirmCancel(false);
+        setMessage("Proposal cancelled before execution.");
+      } else if (next === "archive") {
+        await api.archiveRemediationProposal(proposalId);
+        setMessage("Remediation record archived. Immutable artifact, approval, and audit history remain preserved.");
+      } else if (next === "restore") {
+        await api.restoreRemediationProposal(proposalId);
+        setMessage("Remediation record restored to active list.");
       } else {
         const result = await api.decideRemediationProposal(proposalId, next);
-        setMessage(`Proposal ${result.approvalState}. Automated execution remains disabled.`);
+        setMessage(`Proposal ${result.approvalState}. An enabled remediation worker may create a draft pull request automatically.`);
       }
       await reload();
     } catch (error) { setMessage(getErrorMessage(error)); }
@@ -45,7 +71,8 @@ export function RemediationProposalPage() {
   const proposal = current?.proposal;
   const plan = proposal?.plan && typeof proposal.plan === "object" ? proposal.plan as Record<string, unknown> : null;
   return <>
-    <PageHeading title="Remediation proposal" description="Review the persisted plan and exact artifact metadata. Approval is explicit and does not start execution." />
+    <PageHeading title="Remediation proposal" description="Review the persisted plan and exact artifact metadata. When execution is available, approval makes the artifact eligible for an automatic draft PR." />
+    <WorkerStatusBanner />
     {!current && <Loading label="Loading proposal" />}
     {current?.error && <ErrorState error={current.error} onRetry={() => void reload()} />}
     {proposal && <section className="card-surface detail-card" aria-label="Proposal details">
@@ -56,10 +83,27 @@ export function RemediationProposalPage() {
         <dt>Plan hash</dt><dd><code>{proposal.planHash}</code></dd><dt>Created</dt><dd>{formatDate(proposal.createdAt)}</dd>
         {proposal.approvedAt && <><dt>Approved</dt><dd>{formatDate(proposal.approvedAt)}</dd></>}
         {proposal.invalidatedAt && <><dt>Invalidated</dt><dd>{formatDate(proposal.invalidatedAt)}</dd></>}
+        {proposal.archivedAt && <><dt>Archived</dt><dd>{formatDate(proposal.archivedAt)}</dd></>}
         {proposal.executionArtifact && <><dt>Artifact hash</dt><dd><code>{proposal.executionArtifact.artifactHash}</code></dd>
           <dt>Approved base</dt><dd>{proposal.executionArtifact.baseRef} @ <code>{proposal.executionArtifact.baseCommitSha}</code></dd>
           <dt>Artifact path</dt><dd><code>{proposal.executionArtifact.filePath}</code></dd></>}
       </dl>
+      {proposal.executionArtifact?.diffPreview && <div className="mt-3" aria-label="Verified artifact diff">
+        <div className="d-flex justify-content-between align-items-center mb-1">
+          <strong>Verified change diff ({proposal.executionArtifact.diffPreview.operation}: <code>{proposal.executionArtifact.diffPreview.filePath}</code>)</strong>
+          <span className="small text-muted">+{proposal.executionArtifact.diffPreview.addedLines} / -{proposal.executionArtifact.diffPreview.removedLines} lines</span>
+        </div>
+        <pre className="evidence-json" style={{ whiteSpace: "pre-wrap" }}>{proposal.executionArtifact.diffPreview.unifiedDiff.split("\n").map((line, index) => {
+          const color = line.startsWith("+") && !line.startsWith("+++")
+            ? "#198754"
+            : line.startsWith("-") && !line.startsWith("---")
+              ? "#dc3545"
+              : line.startsWith("@@")
+                ? "#0d6efd"
+                : undefined;
+          return <span key={index} style={{ display: "block", ...(color ? { color } : {}) }}>{line}</span>;
+        })}</pre>
+      </div>}
       {plan && <details><summary>Review persisted plan</summary><pre className="evidence-json">{formatJson(plan)}</pre></details>}
       {proposal.execution && <div className="alert alert-secondary mt-3" role="status">
         <strong>Execution state:</strong> {proposal.execution.status} · stage {proposal.execution.stage ?? "—"} · attempt {proposal.execution.attemptNumber}{proposal.execution.status === "completed" ? " (Draft PR delivered — finding resolution requires a subsequent passing scan)" : ""}
@@ -68,16 +112,63 @@ export function RemediationProposalPage() {
         {proposal.execution.pullRequestUrl && <div>Pull request: <a href={proposal.execution.pullRequestUrl} target="_blank" rel="noreferrer">#{proposal.execution.pullRequestNumber ?? "—"}</a></div>}
         {proposal.execution.failureCode && <div>Failure code: <code>{proposal.execution.failureCode}</code></div>}
       </div>}
+      {proposal.execution?.id && proposal.permissions?.approve && <div className="mt-3">
+        {proposal.execution.status === "execution_started" && <button className="btn btn-outline-warning" disabled={action !== null}
+          onClick={() => void runAction("recover")}>Recover expired execution for review</button>}
+        {proposal.execution.status === "manual_review_required" && <>
+          <p>Review the remote repository and the execution journal before recording a decision. An uncertain remote request may have succeeded.</p>
+          <label><input type="checkbox" checked={reviewed} onChange={(event) => setReviewed(event.target.checked)} /> I reviewed the remote outcome and understand that recording failure does not undo remote changes.</label>
+          <div><button className="btn btn-outline-danger" disabled={!reviewed || action !== null}
+            onClick={() => void runAction("reconcile")}>Record execution as failed</button></div>
+        </>}
+        {proposal.execution.status === "reconciliation_resolved" && proposal.execution.reconciliationOutcome === "failed" &&
+          proposal.permissions.prepareArtifact && <button className="btn btn-outline-primary" disabled={action !== null}
+            onClick={() => void runAction("replace")}>{action === "replace" ? "Verifying repository…" : "Create replacement remediation"}</button>}
+      </div>}
       {proposal.approvalState === "pending" && <div className="d-flex flex-wrap gap-2 mt-3">
-        {!proposal.executionArtifact && proposal.permissions?.prepareArtifact && <button className="btn btn-outline-primary" disabled={action !== null}
+        {!proposal.executionArtifact && proposal.permissions?.prepareArtifact && <button className="btn btn-outline-primary" type="button" disabled={action !== null}
           onClick={() => void runAction("prepare")}>{action === "prepare" ? "Preparing…" : "Prepare verified artifact"}</button>}
-        {proposal.executionArtifact && proposal.permissions?.approve && <button className="btn btn-primary" disabled={action !== null}
+        {proposal.executionArtifact && proposal.permissions?.approve && <button className="btn btn-primary" type="button" disabled={action !== null}
           onClick={() => void runAction("approve")}>{action === "approve" ? "Approving…" : "Approve proposal"}</button>}
-        {proposal.permissions?.approve && <button className="btn btn-outline-danger" disabled={action !== null}
+        {proposal.permissions?.approve && <button className="btn btn-outline-danger" type="button" disabled={action !== null}
           onClick={() => void runAction("reject")}>{action === "reject" ? "Rejecting…" : "Reject proposal"}</button>}
       </div>}
-      {proposal.approvalState === "approved" && <div className="alert alert-info mt-3" role="status">Approved artifact is persisted. Background remediation execution is disabled in this release.</div>}
+      {proposal.approvalState === "approved" && proposal.status === "pending" && <div className="alert alert-info mt-3" role="status">Approved artifact is eligible for execution. An enabled remediation worker may create a draft pull request automatically.</div>}
       {proposal.approvalState === "invalidated" && <div className="alert alert-warning mt-3" role="alert"><strong>Proposal invalidated.</strong> {proposal.invalidationReason ?? "This proposal is stale and can no longer be approved."}</div>}
+      {(() => {
+        const canCancel = Boolean(proposal.permissions?.cancel);
+        const canArchive = Boolean(proposal.permissions?.archive);
+        if (!canCancel && !canArchive) return null;
+        return (
+          <div className="d-flex flex-wrap gap-2 align-items-center mt-3">
+            {canCancel && !proposal.archivedAt && (
+              confirmCancel ? <>
+                <span className="small text-muted">Cancel before worker claim?</span>
+                <button className="btn btn-sm btn-danger" type="button" disabled={action !== null} onClick={() => void runAction("cancel")}>
+                  {action === "cancel" ? "Cancelling…" : "Confirm cancel proposal"}
+                </button>
+                <button className="btn btn-sm btn-outline-secondary" type="button" disabled={action !== null} onClick={() => setConfirmCancel(false)}>
+                  Keep proposal
+                </button>
+              </> : (
+                <button className="btn btn-outline-secondary" type="button" disabled={action !== null} onClick={() => setConfirmCancel(true)}>
+                  Cancel proposal
+                </button>
+              )
+            )}
+            {canArchive && !proposal.archivedAt && (
+              <button className="btn btn-outline-secondary" type="button" disabled={action !== null} onClick={() => void runAction("archive")}>
+                {action === "archive" ? "Archiving…" : "Archive remediation"}
+              </button>
+            )}
+            {canArchive && Boolean(proposal.archivedAt) && (
+              <button className="btn btn-outline-primary" type="button" disabled={action !== null} onClick={() => void runAction("restore")}>
+                {action === "restore" ? "Restoring…" : "Restore remediation"}
+              </button>
+            )}
+          </div>
+        );
+      })()}
       {message && <div className="alert alert-secondary mt-3" role="status">{message}</div>}
     </section>}
     <p className="back-link"><Link to="/findings">Back to findings</Link></p>

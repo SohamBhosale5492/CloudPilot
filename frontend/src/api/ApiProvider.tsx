@@ -5,7 +5,7 @@ import type { FrontendConfig } from "../auth/config";
 
 const ApiContext = createContext<CloudPilotApi | null>(null);
 
-export function ApiProvider({ config, children }: { config: FrontendConfig; children: ReactNode }) {
+export function ApiProvider({ config, children }: { config: Pick<FrontendConfig, "apiBaseUrl">; children: ReactNode }) {
   const { getAccessToken } = useAuth();
   const api = useMemo(
     () => new CloudPilotApi(createApiClient(config.apiBaseUrl, getAccessToken)),

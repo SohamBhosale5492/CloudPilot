@@ -27,6 +27,7 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import YAML from "yaml";
 import {
   GitHubConnector,
   GitHubInputError,
@@ -42,6 +43,9 @@ import {
   patchObservabilityYaml,
   patchPrometheusAlertRulesYaml,
   validatePrometheusAlertRulesYaml,
+  patchLoggingYaml,
+  validateLoggingConfigYaml,
+  resolveLogTarget,
   UnsupportedFindingError,
   MalformedYamlError,
   UnsupportedYamlStructureError,
@@ -403,7 +407,8 @@ test("isRemediationSupported: false for non-gap outcome", () => {
 
 test("isRemediationSupported: false for unsupported signals", () => {
   assert.equal(isRemediationSupported("trace", "gap"), true);
-  assert.equal(isRemediationSupported("log", "gap"), false);
+  assert.equal(isRemediationSupported("log", "gap"), true);
+  assert.equal(isRemediationSupported("profile", "gap"), false);
 });
 
 test("buildIdempotencyKey: same inputs always produce same key", () => {
@@ -1056,6 +1061,9 @@ test("planRemediation: CP-RULE-OBS-GAP-METRIC-PRESENT derives demo_http_server_r
     "# cloudpilot:metrics",
     "metrics:",
     "  - name: demo_http_server_requests_total",
+    "    service: demo-service",
+    "    route: /api/demo",
+    "    method: GET",
     "    labels:",
     "      service: demo-service",
     "      route: /api/demo",
@@ -1066,6 +1074,33 @@ test("planRemediation: CP-RULE-OBS-GAP-METRIC-PRESENT derives demo_http_server_r
 
   assert.equal(rendered, expectedYaml);
   assert.equal(patch.applyPatch(rendered), rendered, "Applying metric patch twice must be idempotent");
+});
+
+test("planRemediation: business-event counter patch is compatible with configuration-gated service instrumentation", () => {
+  const finding = makeGapFinding({
+    requirementId: "store_orders_placed_total",
+    ruleId: "CP-RULE-OBS-GAP-METRIC-PRESENT",
+    ruleVersion: "1.0.0",
+    signal: "metric",
+    outcome: "gap",
+    expected: "store_orders_placed_total for service=order-service, route=/orders, method=POST with value >= 1",
+    observed: "No matching samples in complete Prometheus evidence.",
+    reason: "Configured business counter has no matching sample.",
+    evidenceJson: { evidence: { data: { source: "prometheus", samples: [{
+      metricName: "store_orders_placed_total", labels: { service: "order-service", route: "/orders", method: "POST", status: "success" }, value: 0
+    }] } } }
+  });
+  const baseline = "metrics:\n  - name: store_http_requests_total\n    service: order-service\n    route: /orders\n    method: POST\n";
+  const patch = planRemediation(finding);
+  const rendered = patch.applyPatch(baseline);
+  const entries = (YAML.parse(rendered) as { metrics: Array<Record<string, unknown>> }).metrics;
+  assert.equal(entries.length, 2);
+  assert.deepEqual(entries[0], { name: "store_http_requests_total", service: "order-service", route: "/orders", method: "POST" });
+  assert.deepEqual(entries[1], {
+    name: "store_orders_placed_total", service: "order-service", route: "/orders", method: "POST",
+    labels: { service: "order-service", route: "/orders", method: "POST" }
+  });
+  assert.equal(patch.applyPatch(rendered), rendered);
 });
 
 test("planRemediation: derives metric name and required labels from structured evidenceJson when expected is empty", () => {
@@ -1532,4 +1567,295 @@ test("planRemediation: trace gap produces valid config/observability/tracing.yam
   assert.ok(once.includes("demo-service"));
   const twice = patch.applyPatch(once);
   assert.equal(twice, once);
+});
+
+test("trace remediation enables an explicitly disabled service without changing other services", () => {
+  const patch = planRemediation(makeGapFinding({ signal: "trace", requirementId: "order-traces",
+    expected: "Jaeger contains at least one recent trace for service 'order-service'." }));
+  const before = "tracing:\n  enabled: true\n  propagators: [tracecontext, baggage]\n  otlp_endpoint: http://otel-collector:4318/v1/traces\nservices:\n  order-service:\n    enabled: false\n  product-service:\n    enabled: true\n";
+  const after = patch.applyPatch(before);
+  assert.ok(after.includes("order-service:\n    enabled: true"));
+  assert.ok(after.includes("product-service:\n    enabled: true"));
+  assert.ok(after.includes("http://otel-collector:4318/v1/traces"));
+  assert.equal(patch.applyPatch(after), after);
+  assert.throws(() => patch.applyPatch(before.replace("    enabled: false", "    - invalid")), UnsupportedYamlStructureError);
+});
+
+test("planRemediation: health gap derives service, endpoint, and interval_seconds from requirement/evidence and preserves existing /health", () => {
+  const patch = planRemediation(
+    makeGapFinding({
+      signal: "health",
+      requirementId: "order_service_readiness_health",
+      ruleId: "CP-RULE-OBS-GAP-HEALTH-READY",
+      expected: "HTTP health endpoint /ready responds with a 2xx status.",
+      evidenceJson: {
+        requirement: {
+          id: "order_service_readiness_health",
+          signal: "health",
+          kind: "http",
+          service: "order-service",
+          endpoint: "/ready"
+        },
+        evidence: {
+          signal: "health",
+          data: { endpoint: "/ready", probeOutcome: "http_error", statusCode: 404 }
+        }
+      }
+    })
+  );
+
+  assert.equal(patch.filePath, "config/observability/health-checks.yaml");
+  assert.ok(patch.prTitle.includes("order-service"));
+  assert.ok(patch.prTitle.includes("/ready"));
+
+  const existingYaml = [
+    "# cloudpilot:health",
+    "health_checks:",
+    "  - service: order-service",
+    "    endpoint: /health",
+    "    interval_seconds: 10",
+    ""
+  ].join("\n");
+
+  const once = patch.applyPatch(existingYaml);
+  const parsed = YAML.parse(once) as { health_checks: Array<{ service: string; endpoint?: string; interval_seconds?: number }> };
+  assert.equal(parsed.health_checks.length, 2);
+  assert.deepEqual(parsed.health_checks[0], {
+    service: "order-service",
+    endpoint: "/health",
+    interval_seconds: 10
+  });
+  assert.deepEqual(parsed.health_checks[1], {
+    service: "order-service",
+    endpoint: "/ready",
+    interval_seconds: 30
+  });
+
+  const twice = patch.applyPatch(once);
+  assert.equal(twice, once, "Repeated application must not duplicate (service, endpoint)");
+});
+
+test("planRemediation: health gap deduplicates on (service, endpoint) even when interval_seconds differs", () => {
+  const patch = planRemediation(
+    makeGapFinding({
+      signal: "health",
+      requirementId: "order_service_readiness_health",
+      expected: "HTTP health endpoint /ready responds with a 2xx status.",
+      evidenceJson: {
+        serviceName: "order-service",
+        endpoint: "/ready"
+      }
+    })
+  );
+
+  const existingReady = [
+    "health_checks:",
+    "  - service: order-service",
+    "    endpoint: /ready",
+    "    interval_seconds: 15",
+    ""
+  ].join("\n");
+
+  assert.equal(patch.applyPatch(existingReady), existingReady);
+});
+
+test("planRemediation: health gap rejects invalid or conflicting structured evidence", () => {
+  assert.throws(
+    () =>
+      planRemediation(
+        makeGapFinding({
+          signal: "health",
+          evidenceJson: { service: "order-service", endpoint: "not-a-route" }
+        })
+      ),
+    UnsupportedFindingError
+  );
+  assert.throws(
+    () =>
+      planRemediation(
+        makeGapFinding({
+          signal: "health",
+          evidenceJson: {
+            service: "order-service",
+            requirement: { service: "product-service", endpoint: "/ready" }
+          }
+        })
+      ),
+    UnsupportedFindingError
+  );
+});
+
+
+test("planRemediation: real-style Phase 06 health finding for order-service /ready preserves /health", () => {
+  const patch = planRemediation({
+    requirementId: "unhelpful-id-name",
+    ruleId: "CP-RULE-OBS-GAP-HEALTH-ENDPOINT",
+    ruleVersion: "1.0.0",
+    signal: "health",
+    outcome: "gap",
+    expected: "HTTP health endpoint /ready responds with a 2xx status.",
+    observed: "HTTP health endpoint /ready returned status 404.",
+    reason: "Health endpoint /ready returned a non-2xx HTTP status.",
+    evidenceJson: {
+      provenance: { target: "http://127.0.0.1:4002/ready", adapter: "http-health-probe" },
+      evidence: {
+        signal: "health",
+        requirementId: "unhelpful-id-name",
+        available: true,
+        complete: true,
+        data: { endpoint: "/ready", statusCode: 404, probeOutcome: "http_error" }
+      },
+      sourceEvidence: null,
+      sourceModelDigest: null,
+      requirement: {
+        id: "unhelpful-id-name",
+        signal: "health",
+        kind: "http",
+        endpoint: "/ready",
+        service: "order-service"
+      }
+    }
+  });
+
+  const existingYaml = [
+    "# cloudpilot:health",
+    "health_checks:",
+    "  - service: api-gateway",
+    "    endpoint: /health",
+    "    interval_seconds: 10",
+    "  - service: order-service",
+    "    endpoint: /health",
+    "    interval_seconds: 10",
+    ""
+  ].join("\n");
+
+  const patched = patch.applyPatch(existingYaml);
+  const parsed = YAML.parse(patched) as {
+    health_checks: Array<{ service: string; endpoint: string; interval_seconds: number }>;
+  };
+  assert.deepEqual(parsed.health_checks, [
+    { service: "api-gateway", endpoint: "/health", interval_seconds: 10 },
+    { service: "order-service", endpoint: "/health", interval_seconds: 10 },
+    { service: "order-service", endpoint: "/ready", interval_seconds: 30 }
+  ]);
+  assert.equal(patch.applyPatch(patched), patched);
+});
+
+test("planRemediation: generates idempotent config/observability/logging.yaml patch for supported configuration-gated log gap", () => {
+  const finding = makeGapFinding({
+    requirementId: "order_service_structured_logs",
+    ruleId: "CP-RULE-OBS-GAP-LOG-STRUCTURED",
+    ruleVersion: "1.0.0",
+    signal: "log",
+    outcome: "gap",
+    expected: "Loki contains structured JSON logs with required fields: timestamp, level, service, message, correlation_id.",
+    observed: "Loki logs are missing required field(s): correlation_id.",
+    reason: "Structured JSON log validation against required fields failed.",
+    evidenceJson: {
+      logServiceLabel: "service",
+      requirement: {
+        id: "order_service_structured_logs",
+        signal: "log",
+        service: "order-service",
+        fields: ["timestamp", "level", "service", "message", "correlation_id"]
+      },
+      evidence: {
+        available: true,
+        complete: true,
+        data: {
+          totalEntries: 5,
+          validJsonEntries: 5,
+          observedFields: ["level", "message", "service", "timestamp"],
+          missingFields: ["correlation_id"],
+          serviceName: "order-service",
+          serviceLabel: "service"
+        }
+      }
+    }
+  });
+
+  const target = resolveLogTarget(finding);
+  assert.deepEqual(target, {
+    service: "order-service",
+    requiredFields: ["timestamp", "level", "service", "message", "correlation_id"],
+    serviceLabel: "service"
+  });
+
+  const patch = planRemediation(finding);
+  assert.equal(patch.filePath, "config/observability/logging.yaml");
+  assert.match(patch.prBody, /does not perform arbitrary application logging code edits/i);
+
+  const baselineYaml = [
+    "# cloudpilot:logging",
+    "logging:",
+    "  format: json",
+    "  service_label: service",
+    "  required_fields:",
+    "    - timestamp",
+    "    - level",
+    "    - service",
+    "    - message",
+    "",
+    "services:",
+    "  api-gateway:",
+    "    enabled: true",
+    "    structured_json: true",
+    "    required_fields:",
+    "      - timestamp",
+    "      - level",
+    "      - service",
+    "      - message",
+    "      - correlation_id",
+    "  order-service:",
+    "    enabled: true",
+    "    structured_json: true",
+    "    required_fields:",
+    "      - timestamp",
+    "      - level",
+    "      - service",
+    "      - message",
+    ""
+  ].join("\n");
+
+  const patched = patch.applyPatch(baselineYaml);
+  validateLoggingConfigYaml(patched);
+  const parsed = YAML.parse(patched) as {
+    logging: { format: string; service_label: string };
+    services: Record<string, { enabled: boolean; structured_json: boolean; required_fields: string[] }>;
+  };
+  assert.equal(parsed.logging.format, "json");
+  assert.equal(parsed.logging.service_label, "service");
+  assert.deepEqual(parsed.services["api-gateway"].required_fields, [
+    "timestamp", "level", "service", "message", "correlation_id"
+  ]);
+  assert.deepEqual(parsed.services["order-service"].required_fields, [
+    "timestamp", "level", "service", "message", "correlation_id"
+  ]);
+  // Idempotent on second application
+  assert.equal(patch.applyPatch(patched), patched);
+});
+
+test("planRemediation: rejects unmapped or invalid log findings without claiming arbitrary code remediation", () => {
+  assert.throws(
+    () => planRemediation(makeGapFinding({
+      signal: "log",
+      expected: "Loki contains structured JSON logs with required fields: correlation_id.",
+      evidenceJson: { requirement: { id: "no-service", signal: "log", fields: ["correlation_id"] } }
+    })),
+    UnsupportedFindingError
+  );
+  assert.throws(
+    () => planRemediation(makeGapFinding({
+      signal: "log",
+      evidenceJson: {
+        requirement: { id: "conflict", signal: "log", service: "order-service", fields: ["correlation_id"] },
+        evidence: { data: { serviceName: "api-gateway" } }
+      }
+    })),
+    UnsupportedFindingError
+  );
+  assert.throws(
+    () => patchLoggingYaml("logging: invalid", "order-service", ["correlation_id"]),
+    UnsupportedYamlStructureError
+  );
 });

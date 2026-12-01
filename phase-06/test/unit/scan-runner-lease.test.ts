@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import type { PrismaClient, Scan } from "@prisma/client";
 import { BoundedScanRunner } from "../../src/jobs/scan-runner.js";
 import type { ScanLease } from "../../src/db/scan-repo.js";
+import { createTrustedLocalPolicy } from "../../../phase-01/demo-service/src/telemetry-network-policy.js";
 
 test("heartbeat ownership loss aborts inspection and prevents completion, failure, and terminal audit", async () => {
   const lease: ScanLease = {
@@ -18,7 +19,8 @@ test("heartbeat ownership loss aborts inspection and prevents completion, failur
   const runner = new BoundedScanRunner({} as PrismaClient, {
     workerId: lease.workerId,
     heartbeatIntervalMs: 2,
-    autoStart: false
+    autoStart: false,
+    telemetryNetworkPolicy: createTrustedLocalPolicy(["http://127.0.0.1:12345"])
   });
   const fakes = {
     scanRepo: {

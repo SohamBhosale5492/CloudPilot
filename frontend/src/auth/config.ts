@@ -2,11 +2,16 @@ import type { Configuration } from "@azure/msal-browser";
 
 const GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-export interface FrontendConfig {
+export interface EntraFrontendConfig {
   tenantId: string;
   clientId: string;
   apiClientId: string;
   apiScope: string;
+  redirectUri: string;
+}
+
+export interface FrontendConfig {
+  microsoft: EntraFrontendConfig | null;
   apiBaseUrl: string;
   redirectUri: string;
 }
@@ -21,19 +26,38 @@ export function readFrontendConfig(env: ImportMetaEnv, origin: string): ConfigRe
   const apiBaseUrl = env.VITE_API_BASE_URL?.trim() || "/";
   const errors: string[] = [];
 
+  if (!isSafeApiBaseUrl(apiBaseUrl, origin)) {
+    errors.push("VITE_API_BASE_URL must be a same-origin path, HTTPS URL, or loopback HTTP URL.");
+  }
+
+  const hasAnyEntra = Boolean(tenantId || clientId || apiClientId || apiScope);
+  if (!hasAnyEntra) {
+    if (errors.length) return { config: null, errors };
+    return {
+      config: {
+        microsoft: null,
+        apiBaseUrl,
+        redirectUri: origin
+      },
+      errors: []
+    };
+  }
+
   if (!tenantId || !GUID.test(tenantId)) errors.push("VITE_ENTRA_TENANT_ID must be a tenant GUID.");
   if (!clientId || !GUID.test(clientId)) errors.push("VITE_ENTRA_CLIENT_ID must be a client application GUID.");
   if (!apiClientId || !GUID.test(apiClientId)) errors.push("VITE_ENTRA_API_CLIENT_ID must be the CloudPilot API application GUID.");
   if (!apiScope) errors.push("VITE_ENTRA_API_SCOPE must contain the delegated CloudPilot API scope.");
-  if (!isSafeApiBaseUrl(apiBaseUrl, origin)) errors.push("VITE_API_BASE_URL must be a same-origin path, HTTPS URL, or loopback HTTP URL.");
   if (errors.length || !tenantId || !clientId || !apiClientId || !apiScope) return { config: null, errors };
 
   return {
     config: {
-      tenantId: tenantId.toLowerCase(),
-      clientId: clientId.toLowerCase(),
-      apiClientId: apiClientId.toLowerCase(),
-      apiScope,
+      microsoft: {
+        tenantId: tenantId.toLowerCase(),
+        clientId: clientId.toLowerCase(),
+        apiClientId: apiClientId.toLowerCase(),
+        apiScope,
+        redirectUri: origin
+      },
       apiBaseUrl,
       redirectUri: origin
     },
@@ -56,7 +80,7 @@ function isSafeApiBaseUrl(value: string, origin: string): boolean {
   }
 }
 
-export function createMsalConfiguration(config: FrontendConfig): Configuration {
+export function createMsalConfiguration(config: EntraFrontendConfig): Configuration {
   return {
     auth: {
       clientId: config.clientId,

@@ -786,6 +786,51 @@ function makeIdentityResolver(userId = ACTOR_ID) {
   };
 }
 
+test("expired execution recovery invokes only the fenced manual review transition", async () => {
+  const lease = { id: "rem-1", tenantId: TENANT_ID, projectId: PROJECT_ID, workerId: "worker", leaseToken: EXECUTION_ID, retriesLeft: 2 };
+  let called = 0;
+  const tx = { $queryRaw: async (parts: TemplateStringsArray) => {
+    const sql = parts.join("?");
+    assert.match(sql, /lease_expires_at <= clock_timestamp\(\)/);
+    assert.match(sql, /m\.role IN \('owner', 'admin'\)/);
+    assert.match(sql, /request_intent/);
+    assert.match(sql, /FOR UPDATE OF r/);
+    return [lease];
+  } };
+  const prisma = { $transaction: async (fn: (value: typeof tx) => unknown) => fn(tx) } as unknown as PrismaClient;
+  const persistence = { expireClaimWithinTransaction: async (_tx: unknown, value: unknown) => {
+    called++; assert.deepEqual(value, lease); return "manual_review";
+  } } as unknown as RemediationExecutionPersistenceService;
+  const routes = new RemediationReconciliationApiRoutes(makeIdentityResolver() as never, persistence, prisma, { expectedIssuer: "https://issuer.test" });
+  const { ctx, getStatus } = makeTestContext({ method: "POST", pathname: `/api/v1/remediation-executions/${EXECUTION_ID}/reconciliation/recover-expired` });
+  await routes.handle(ctx);
+  assert.equal(getStatus(), 200);
+  assert.equal(called, 1);
+});
+
+test("expired recovery refuses an unauthorized or ineligible execution without invoking settlement", async () => {
+  let called = false;
+  const tx = { $queryRaw: async () => [] };
+  const prisma = { $transaction: async (fn: (value: typeof tx) => unknown) => fn(tx) } as unknown as PrismaClient;
+  const persistence = { expireClaimWithinTransaction: async () => { called = true; return "manual_review"; } } as unknown as RemediationExecutionPersistenceService;
+  const routes = new RemediationReconciliationApiRoutes(makeIdentityResolver() as never, persistence, prisma, { expectedIssuer: "https://issuer.test" });
+  const { ctx, getStatus } = makeTestContext({ method: "POST", pathname: `/api/v1/remediation-executions/${EXECUTION_ID}/reconciliation/recover-expired` });
+  await routes.handle(ctx);
+  assert.equal(getStatus(), 409);
+  assert.equal(called, false);
+});
+
+test("expired recovery rejects an outcome that would requeue work instead of entering manual review", async () => {
+  const lease = { id: "rem-1", tenantId: TENANT_ID, projectId: PROJECT_ID, workerId: "worker", leaseToken: EXECUTION_ID, retriesLeft: 2 };
+  const tx = { $queryRaw: async () => [lease] };
+  const prisma = { $transaction: async (fn: (value: typeof tx) => unknown) => fn(tx) } as unknown as PrismaClient;
+  const persistence = { expireClaimWithinTransaction: async () => "requeued" } as unknown as RemediationExecutionPersistenceService;
+  const routes = new RemediationReconciliationApiRoutes(makeIdentityResolver() as never, persistence, prisma, { expectedIssuer: "https://issuer.test" });
+  const { ctx, getStatus } = makeTestContext({ method: "POST", pathname: `/api/v1/remediation-executions/${EXECUTION_ID}/reconciliation/recover-expired` });
+  await routes.handle(ctx);
+  assert.equal(getStatus(), 409);
+});
+
 test("C1: GET /api/v1/remediation-executions/:id — not found when no matching row", async () => {
   const prisma = {
     $queryRaw: async () => [],

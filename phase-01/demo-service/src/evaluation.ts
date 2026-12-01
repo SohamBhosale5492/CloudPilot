@@ -29,12 +29,22 @@ export interface MetricSample {
   value: number;
 }
 
+export type MetricSeriesDiagnosticState =
+  | "missing"
+  | "insufficient_samples"
+  | "warming_up"
+  | "idle_after_restart";
+
 export interface TelemetryEvidence {
   source: "synthetic-fixture" | "prometheus";
   collectedAt: string;
   available: boolean;
   complete: boolean;
   samples: MetricSample[];
+  seriesState?: MetricSeriesDiagnosticState;
+  rawSeriesCount?: number;
+  diagnosticCode?: string;
+  diagnosticReason?: string;
 }
 
 export interface EvaluationInput {
@@ -249,13 +259,40 @@ export function evaluateRequestMetricRequirement(input: EvaluationInput): Findin
     };
   }
 
+  if (distinctSeries.samples.length === 0) {
+    if (evidence.seriesState === "insufficient_samples") {
+      return {
+        ...baseFinding,
+        outcome: "inconclusive",
+        observed: `Matching metric series exists (${evidence.rawSeriesCount ?? 1} series in Prometheus), but the scan window has insufficient samples (< 2 scrapes) to evaluate increase().`,
+        reason: evidence.diagnosticReason ??
+          "Prometheus contains the matching metric series, but fewer than two scrape samples exist in the scan window to compute an increase(). Wait for additional scrapes or generate activity and re-scan rather than creating an instrumentation remediation."
+      };
+    }
+
+    if (evidence.seriesState === "warming_up" || evidence.seriesState === "idle_after_restart") {
+      return {
+        ...baseFinding,
+        outcome: "inconclusive",
+        observed: "No matching samples emitted during target startup warm-up or idle post-restart window (zero service request activity observed).",
+        reason: evidence.diagnosticReason ??
+          "An empty increase() result during startup warm-up or an idle post-restart period with zero recorded request activity does not prove missing instrumentation. Generate application traffic and re-scan rather than creating an instrumentation remediation."
+      };
+    }
+
+    return {
+      ...baseFinding,
+      outcome: "gap",
+      observed: "No matching metric samples were present in complete telemetry evidence.",
+      reason: "Complete telemetry evidence proves the required request metric condition is violated (no matching metric series found; missing instrumentation or configuration)."
+    };
+  }
+
   return {
     ...baseFinding,
-    outcome: "gap",
-    observed: distinctSeries.samples.length === 0
-      ? "No matching metric samples were present in complete telemetry evidence."
-      : `Found ${distinctSeries.samples.length} distinct matching series with aggregate value ${total}.`,
-    reason: "Complete telemetry evidence proves the required request metric condition is violated."
+    outcome: "inconclusive",
+    observed: `Existing metric detected (${distinctSeries.samples.length} distinct matching series), but activity in the scan window (${total}) is below the required minimum (${requirement.minimumCount}).`,
+    reason: `Telemetry shows the metric series is present in Prometheus, but recent window activity (${total}) is insufficient to verify the required >= ${requirement.minimumCount} threshold. Generate recent traffic and re-scan rather than creating an instrumentation remediation.`
   };
 }
 

@@ -7,8 +7,14 @@ import { discoverArchitecture } from "../../../phase-01/demo-service/src/archite
 import type { ExpectedObservabilityModel, ExpectedRequirement } from "../../../phase-01/demo-service/src/expected-observability.js";
 import { analyzeNodeExpressSource, expectedModelDigest, type SourceObservabilityAnalysis, type SourceSnapshotFile } from "../../../phase-01/demo-service/src/source-observability-analysis.js";
 import type { AuthenticatedRouteContext, AuthenticatedRouteExtension } from "../../../phase-06/src/api/server.js";
-import { hasPermission } from "../../../phase-06/src/rbac/guard.js";
+import { hasRoutePermission } from "../../../phase-06/src/rbac/guard.js";
 import { validateProjectTargetConfig } from "../../../phase-06/src/api/validation.js";
+import {
+  resolveTelemetryNetworkPolicyFromEnv,
+  type TelemetryNetworkPolicy
+} from "../../../phase-01/demo-service/src/telemetry-network-policy.js";
+import { GitHubOnboardingError, type GitHubProjectOnboardingReader } from "../github/repository-onboarding-reader.js";
+import { WorkspaceAuthorizationError, type PrismaWorkspaceAuthorizationService } from "../organizations/workspace-authorization.js";
 
 export interface UploadedManifest {
   path: string;
@@ -19,12 +25,18 @@ export interface ArchitectureDiscoveryService {
   discover(files: UploadedManifest[]): Promise<ArchitectureDiscoveryResult>;
 }
 
+export interface ArchitectureAuditContext {
+  organizationId?: string;
+  identityUserId?: string;
+}
+
 export interface ArchitectureProjectStore {
   exists(tenantId: string, projectId: string): Promise<boolean>;
-  saveExpectedModel(tenantId: string, projectId: string, actorId: string, model: ExpectedObservabilityModel): Promise<boolean>;
-  mergeExpectedModel(tenantId: string, projectId: string, actorId: string, expectedCurrent: unknown, model: ExpectedObservabilityModel): Promise<boolean>;
-  saveTargetConfig(tenantId: string, projectId: string, actorId: string, targetConfig: unknown): Promise<boolean>;
-  saveSourceAnalysis(tenantId: string, projectId: string, actorId: string, expectedCurrent: unknown, model: ExpectedObservabilityModel, analysis: SourceObservabilityAnalysis): Promise<boolean>;
+  isArchived?(tenantId: string, projectId: string): Promise<boolean>;
+  saveExpectedModel(tenantId: string, projectId: string, actorId: string, model: ExpectedObservabilityModel, auditContext?: ArchitectureAuditContext): Promise<boolean>;
+  mergeExpectedModel(tenantId: string, projectId: string, actorId: string, expectedCurrent: unknown, model: ExpectedObservabilityModel, auditContext?: ArchitectureAuditContext): Promise<boolean>;
+  saveTargetConfig(tenantId: string, projectId: string, actorId: string, targetConfig: unknown, auditContext?: ArchitectureAuditContext): Promise<boolean>;
+  saveSourceAnalysis(tenantId: string, projectId: string, actorId: string, expectedCurrent: unknown, model: ExpectedObservabilityModel, analysis: SourceObservabilityAnalysis, auditContext?: ArchitectureAuditContext): Promise<boolean>;
 }
 
 export interface SourceObservabilityDiscoveryService {
@@ -124,16 +136,23 @@ export class PrismaArchitectureProjectStore implements ArchitectureProjectStore 
     return (await this.prisma.project.findFirst({ where: { id: projectId, tenantId }, select: { id: true } })) !== null;
   }
 
-  async saveExpectedModel(tenantId: string, projectId: string, actorId: string, model: ExpectedObservabilityModel): Promise<boolean> {
+  async isArchived(tenantId: string, projectId: string): Promise<boolean> {
+    const project = await this.prisma.project.findFirst({ where: { id: projectId, tenantId }, select: { archivedAt: true } });
+    return Boolean(project?.archivedAt);
+  }
+
+  async saveExpectedModel(tenantId: string, projectId: string, actorId: string, model: ExpectedObservabilityModel, auditContext?: ArchitectureAuditContext): Promise<boolean> {
     return this.prisma.$transaction(async (tx) => {
       const updated = await tx.project.updateMany({
-        where: { id: projectId, tenantId },
+        where: { id: projectId, tenantId, archivedAt: null },
         data: { expectedModel: model as unknown as Prisma.InputJsonValue }
       });
       if (updated.count !== 1) return false;
       await tx.auditEvent.create({
         data: {
           tenantId,
+          ...(auditContext?.organizationId ? { organizationId: auditContext.organizationId } : {}),
+          ...(auditContext?.identityUserId ? { actorIdentityUserId: auditContext.identityUserId } : {}),
           actorId,
           action: "PROJECT_EXPECTED_MODEL_UPDATED",
           resourceType: "project",
@@ -146,7 +165,7 @@ export class PrismaArchitectureProjectStore implements ArchitectureProjectStore 
     });
   }
 
-  async mergeExpectedModel(tenantId: string, projectId: string, actorId: string, expectedCurrent: unknown, model: ExpectedObservabilityModel): Promise<boolean> {
+  async mergeExpectedModel(tenantId: string, projectId: string, actorId: string, expectedCurrent: unknown, model: ExpectedObservabilityModel, auditContext?: ArchitectureAuditContext): Promise<boolean> {
     return this.prisma.$transaction(async (tx) => {
       const expectedJson = expectedCurrent === null ? null : JSON.stringify(expectedCurrent);
       const modelJson = JSON.stringify(model);
@@ -157,7 +176,10 @@ export class PrismaArchitectureProjectStore implements ArchitectureProjectStore 
       `;
       if (updated !== 1) return false;
       await tx.auditEvent.create({ data: {
-        tenantId, actorId, action: "PROJECT_EXPECTED_MODEL_UPDATED", resourceType: "project",
+        tenantId,
+        ...(auditContext?.organizationId ? { organizationId: auditContext.organizationId } : {}),
+        ...(auditContext?.identityUserId ? { actorIdentityUserId: auditContext.identityUserId } : {}),
+        actorId, action: "PROJECT_EXPECTED_MODEL_UPDATED", resourceType: "project",
         resourceId: projectId, projectId,
         metadataJson: { serviceId: model.serviceId, requirementCount: model.requirements.length, operation: "optimistic-merge" }
       } });
@@ -165,7 +187,7 @@ export class PrismaArchitectureProjectStore implements ArchitectureProjectStore 
     });
   }
 
-  async saveTargetConfig(tenantId: string, projectId: string, actorId: string, targetConfig: unknown): Promise<boolean> {
+  async saveTargetConfig(tenantId: string, projectId: string, actorId: string, targetConfig: unknown, auditContext?: ArchitectureAuditContext): Promise<boolean> {
     return this.prisma.$transaction(async (tx) => {
       const updated = await tx.$executeRaw`
         UPDATE projects
@@ -177,7 +199,10 @@ export class PrismaArchitectureProjectStore implements ArchitectureProjectStore 
       if (updated !== 1) return false;
       await tx.auditEvent.create({
         data: {
-          tenantId, actorId, action: "PROJECT_TELEMETRY_TARGET_UPDATED", resourceType: "project",
+          tenantId,
+          ...(auditContext?.organizationId ? { organizationId: auditContext.organizationId } : {}),
+          ...(auditContext?.identityUserId ? { actorIdentityUserId: auditContext.identityUserId } : {}),
+          actorId, action: "PROJECT_TELEMETRY_TARGET_UPDATED", resourceType: "project",
           resourceId: projectId, projectId,
           metadataJson: {
             configuredTargets: Object.keys(targetConfig as Record<string, unknown>).sort(),
@@ -189,7 +214,7 @@ export class PrismaArchitectureProjectStore implements ArchitectureProjectStore 
     });
   }
 
-  async saveSourceAnalysis(tenantId: string, projectId: string, actorId: string, expectedCurrent: unknown, model: ExpectedObservabilityModel, analysis: SourceObservabilityAnalysis): Promise<boolean> {
+  async saveSourceAnalysis(tenantId: string, projectId: string, actorId: string, expectedCurrent: unknown, model: ExpectedObservabilityModel, analysis: SourceObservabilityAnalysis, auditContext?: ArchitectureAuditContext): Promise<boolean> {
     return this.prisma.$transaction(async (tx) => {
       const expectedJson = expectedCurrent === null ? null : JSON.stringify(expectedCurrent);
       const sourceMetadata = {
@@ -211,7 +236,10 @@ export class PrismaArchitectureProjectStore implements ArchitectureProjectStore 
       `;
       if (updated !== 1) return false;
       await tx.auditEvent.create({ data: {
-        tenantId, actorId, action: "PROJECT_SOURCE_OBSERVABILITY_ANALYZED", resourceType: "project",
+        tenantId,
+        ...(auditContext?.organizationId ? { organizationId: auditContext.organizationId } : {}),
+        ...(auditContext?.identityUserId ? { actorIdentityUserId: auditContext.identityUserId } : {}),
+        actorId, action: "PROJECT_SOURCE_OBSERVABILITY_ANALYZED", resourceType: "project",
         resourceId: projectId, projectId,
         metadataJson: { sourceDigest: analysis.sourceDigest, serviceId: model.serviceId, requirementCount: model.requirements.length, findingCount: analysis.findings.length }
       } });
@@ -228,17 +256,23 @@ function validRequirement(value: unknown): value is ExpectedRequirement {
   if (!isObject(value) || typeof value.id !== "string" || !value.id.trim() ||
       typeof value.signal !== "string" || !SUPPORTED_SIGNALS.has(value.signal)) return false;
   const fields: Record<string, string[]> = {
-    metric: ["id", "signal", "metricName", "dimensions"], log: ["id", "signal", "fields"],
-    trace: ["id", "signal", "serviceName"], health: ["id", "signal", "kind", "endpoint"],
+    metric: ["id", "signal", "metricName", "dimensions"], log: ["id", "signal", "fields", "serviceName"],
+    trace: ["id", "signal", "serviceName"], health: ["id", "signal", "kind", "endpoint", "serviceName"],
     alert: ["id", "signal", "associatedSignal", "condition", "severity"]
   };
   if (Object.keys(value).some((key) => !fields[value.signal as string]?.includes(key))) return false;
   switch (value.signal) {
     case "metric": return typeof value.metricName === "string" && Boolean(value.metricName.trim()) &&
       Array.isArray(value.dimensions) && value.dimensions.every((item) => typeof item === "string" && Boolean(item.trim()));
-    case "log": return Array.isArray(value.fields) && value.fields.every((item) => typeof item === "string" && Boolean(item.trim()));
+    case "log": return Array.isArray(value.fields) && value.fields.every((item) => typeof item === "string" && Boolean(item.trim())) &&
+      (value.serviceName === undefined || (typeof value.serviceName === "string" &&
+        value.serviceName.trim().length > 0 && value.serviceName.trim().length <= 200 &&
+        /^[a-zA-Z0-9._\-]+$/.test(value.serviceName.trim())));
     case "trace": return typeof value.serviceName === "string" && Boolean(value.serviceName.trim());
-    case "health": return value.kind === "http" && typeof value.endpoint === "string" && Boolean(value.endpoint.trim());
+    case "health": return value.kind === "http" && typeof value.endpoint === "string" && Boolean(value.endpoint.trim()) &&
+      (value.serviceName === undefined || (typeof value.serviceName === "string" &&
+        value.serviceName.trim().length > 0 && value.serviceName.trim().length <= 200 &&
+        /^[a-zA-Z0-9._\-]+$/.test(value.serviceName.trim())));
     case "alert": return ["metric", "log", "trace", "health"].includes(String(value.associatedSignal)) &&
       typeof value.condition === "string" && Boolean(value.condition.trim()) && ["warning", "critical"].includes(String(value.severity));
   }
@@ -262,21 +296,61 @@ function routeProjectId(pathname: string, suffix: string): string | null {
   } catch { return null; }
 }
 
-/** Authenticated, legacy-tenant-scoped discovery and explicit expected-model save routes. */
+/** Authenticated, workspace-authorized discovery and explicit expected-model save routes. */
 export class ArchitectureApiRoutes implements AuthenticatedRouteExtension {
   constructor(
     private readonly projects: ArchitectureProjectStore,
     private readonly discovery: ArchitectureDiscoveryService = new LocalManifestArchitectureDiscovery(),
-    private readonly sourceDiscovery: SourceObservabilityDiscoveryService = { analyze: analyzeNodeExpressSource }
-  ) {}
+    private readonly sourceDiscovery: SourceObservabilityDiscoveryService = { analyze: analyzeNodeExpressSource },
+    private readonly githubOnboarding?: GitHubProjectOnboardingReader,
+    private readonly workspaceAuth?: Pick<PrismaWorkspaceAuthorizationService, "authorizeProject">,
+    private readonly telemetryNetworkPolicy: TelemetryNetworkPolicy = resolveTelemetryNetworkPolicyFromEnv()
+  ) {
+    if (process.env.NODE_ENV === "production" && !this.workspaceAuth) {
+      throw new Error("WorkspaceAuthorizer is required for ArchitectureApiRoutes in production.");
+    }
+  }
+
+  private async ensureProjectAuthorized(
+    context: AuthenticatedRouteContext,
+    projectId: string
+  ): Promise<{ ok: true; auditContext?: ArchitectureAuditContext } | { ok: false }> {
+    if (this.workspaceAuth) {
+      try {
+        const access = await this.workspaceAuth.authorizeProject(context.identity, projectId, "project:update");
+        return { ok: true, auditContext: { organizationId: access.organizationId, identityUserId: access.identityUserId } };
+      } catch (error) {
+        if (error instanceof WorkspaceAuthorizationError) {
+          context.sendJson(error.statusCode, { error: error.message });
+          return { ok: false };
+        }
+        throw error;
+      }
+    }
+    if (!await this.projects.exists(context.identity.tenantId, projectId)) {
+      context.sendJson(404, { error: "Project not found." });
+      return { ok: false };
+    }
+    return { ok: true };
+  }
 
   async handle(context: AuthenticatedRouteContext): Promise<boolean> {
+    const checkArchived = async (projectId: string): Promise<boolean> => {
+      if (await this.projects.isArchived?.(context.identity.tenantId, projectId)) {
+        context.sendJson(409, { error: "Project is archived. Restore it before modifying architecture, requirements, or telemetry configuration." });
+        return true;
+      }
+      return false;
+    };
+
     const sourceAnalysisId = routeProjectId(context.pathname, "source-observability-analysis");
     const sourceAnalysisApplyId = routeProjectId(context.pathname, "source-observability-analysis/apply");
     const sourceRouteId = sourceAnalysisApplyId ?? sourceAnalysisId;
     if (sourceRouteId !== null && context.method === "POST") {
-      if (!hasPermission(context.identity, "project:update")) { context.sendJson(403, { error: "Forbidden: insufficient permissions." }); return true; }
-      if (!await this.projects.exists(context.identity.tenantId, sourceRouteId)) { context.sendJson(404, { error: "Project not found." }); return true; }
+      if (!hasRoutePermission(context.identity, "project:update", Boolean(this.workspaceAuth))) { context.sendJson(403, { error: "Forbidden: insufficient permissions." }); return true; }
+      const auth = await this.ensureProjectAuthorized(context, sourceRouteId);
+      if (!auth.ok) return true;
+      if (await checkArchived(sourceRouteId)) return true;
       let body: unknown;
       try { body = await context.parseJsonBody(); } catch { context.sendJson(400, { error: "Invalid or oversized source snapshot." }); return true; }
       if (!isObject(body) || !Array.isArray(body.files) || body.files.length < 1 || body.files.length > 120 ||
@@ -296,55 +370,85 @@ export class ArchitectureApiRoutes implements AuthenticatedRouteExtension {
       }
       const merged = mergeSourceModel(body.expectedCurrentModel ?? null, analysis.expectedModel);
       if (!merged) { context.sendJson(409, { error: "Source requirements conflict with the current model or service. Review the existing model and retry." }); return true; }
-      const saved = await this.projects.saveSourceAnalysis(context.identity.tenantId, sourceRouteId, context.identity.userId, body.expectedCurrentModel ?? null, merged, analysis);
+      const saved = await this.projects.saveSourceAnalysis(context.identity.tenantId, sourceRouteId, context.identity.userId, body.expectedCurrentModel ?? null, merged, analysis, ...(auth.auditContext ? [auth.auditContext] : []));
       if (!saved) { context.sendJson(409, { error: "The expected model changed during source analysis. Reload the project and analyze again." }); return true; }
       context.sendJson(200, { ...analysis, expectedModel: merged, saved: true });
       return true;
     }
     const mergeId = routeProjectId(context.pathname, "expected-model/merge");
     if (mergeId !== null && context.method === "POST") {
-      if (!hasPermission(context.identity, "project:update")) { context.sendJson(403, { error: "Forbidden: insufficient permissions." }); return true; }
-      if (!await this.projects.exists(context.identity.tenantId, mergeId)) { context.sendJson(404, { error: "Project not found." }); return true; }
+      if (!hasRoutePermission(context.identity, "project:update", Boolean(this.workspaceAuth))) { context.sendJson(403, { error: "Forbidden: insufficient permissions." }); return true; }
+      const auth = await this.ensureProjectAuthorized(context, mergeId);
+      if (!auth.ok) return true;
+      if (await checkArchived(mergeId)) return true;
       let body: unknown;
       try { body = await context.parseJsonBody(); } catch { context.sendJson(400, { error: "Invalid JSON request body." }); return true; }
       if (!isObject(body) || !("expectedCurrentModel" in body) || !validExpectedModel(body.expectedModel)) {
         context.sendJson(400, { error: "A valid expectedCurrentModel and expectedModel are required." }); return true;
       }
-      const saved = await this.projects.mergeExpectedModel(context.identity.tenantId, mergeId, context.identity.userId, body.expectedCurrentModel, body.expectedModel);
+      const saved = await this.projects.mergeExpectedModel(context.identity.tenantId, mergeId, context.identity.userId, body.expectedCurrentModel, body.expectedModel, ...(auth.auditContext ? [auth.auditContext] : []));
       if (!saved) { context.sendJson(409, { error: "The expected model changed since this draft was opened. Reload it and merge recommendations again." }); return true; }
       context.sendJson(200, { projectId: mergeId, saved: true, merged: true });
       return true;
     }
     const targetConfigId = routeProjectId(context.pathname, "target-config");
     if (targetConfigId !== null && context.method === "PUT") {
-      if (!hasPermission(context.identity, "project:update")) {
+      if (!hasRoutePermission(context.identity, "project:update", Boolean(this.workspaceAuth))) {
         context.sendJson(403, { error: "Forbidden: insufficient permissions." }); return true;
       }
-      if (!await this.projects.exists(context.identity.tenantId, targetConfigId)) {
-        context.sendJson(404, { error: "Project not found." }); return true;
-      }
+      const auth = await this.ensureProjectAuthorized(context, targetConfigId);
+      if (!auth.ok) return true;
+      if (await checkArchived(targetConfigId)) return true;
       let body: unknown;
       try { body = await context.parseJsonBody(); }
       catch { context.sendJson(400, { error: "Invalid JSON request body." }); return true; }
       const targetConfig = isObject(body) ? body.targetConfig : undefined;
-      const validation = validateProjectTargetConfig(targetConfig);
+      const validation = validateProjectTargetConfig(targetConfig, this.telemetryNetworkPolicy);
       if (!validation.valid || !validation.data) {
         context.sendJson(400, { error: validation.error ?? "Invalid telemetry target configuration." }); return true;
       }
-      const saved = await this.projects.saveTargetConfig(context.identity.tenantId, targetConfigId, context.identity.userId, validation.data);
+      const saved = await this.projects.saveTargetConfig(context.identity.tenantId, targetConfigId, context.identity.userId, validation.data, ...(auth.auditContext ? [auth.auditContext] : []));
       if (!saved) { context.sendJson(404, { error: "Project not found." }); return true; }
       context.sendJson(200, { projectId: targetConfigId, saved: true });
       return true;
     }
 
-    const discoveryId = routeProjectId(context.pathname, "architecture-discovery");
-    if (discoveryId !== null && context.method === "POST") {
-      if (!hasPermission(context.identity, "project:update")) {
+    const githubOnboardingId = routeProjectId(context.pathname, "github-onboarding/discover");
+    if (githubOnboardingId !== null && context.method === "POST") {
+      if (!hasRoutePermission(context.identity, "project:update", Boolean(this.workspaceAuth))) {
         context.sendJson(403, { error: "Forbidden: insufficient permissions." }); return true;
       }
-      if (!await this.projects.exists(context.identity.tenantId, discoveryId)) {
-        context.sendJson(404, { error: "Project not found." }); return true;
+      const auth = await this.ensureProjectAuthorized(context, githubOnboardingId);
+      if (!auth.ok) return true;
+      if (await checkArchived(githubOnboardingId)) return true;
+      if (!this.githubOnboarding) {
+        context.sendJson(503, { error: "Connected GitHub repository discovery is unavailable." }); return true;
       }
+      try {
+        const result = await this.githubOnboarding.discoverProject({
+          tenantId: context.identity.tenantId,
+          projectId: githubOnboardingId,
+          actorSubject: context.identity.userId,
+          ...(context.identity.issuer ? { actorIssuer: context.identity.issuer } : {})
+        });
+        context.sendJson(200, result);
+      } catch (error) {
+        if (error instanceof GitHubOnboardingError) {
+          context.sendJson(error.statusCode, { error: error.message }); return true;
+        }
+        throw error;
+      }
+      return true;
+    }
+
+    const discoveryId = routeProjectId(context.pathname, "architecture-discovery");
+    if (discoveryId !== null && context.method === "POST") {
+      if (!hasRoutePermission(context.identity, "project:update", Boolean(this.workspaceAuth))) {
+        context.sendJson(403, { error: "Forbidden: insufficient permissions." }); return true;
+      }
+      const auth = await this.ensureProjectAuthorized(context, discoveryId);
+      if (!auth.ok) return true;
+      if (await checkArchived(discoveryId)) return true;
       let body: unknown;
       try { body = await context.parseJsonBody(); }
       catch { context.sendJson(400, { error: "Invalid or oversized manifest upload." }); return true; }
@@ -357,12 +461,12 @@ export class ArchitectureApiRoutes implements AuthenticatedRouteExtension {
 
     const modelId = routeProjectId(context.pathname, "expected-model");
     if (modelId !== null && context.method === "PUT") {
-      if (!hasPermission(context.identity, "project:update")) {
+      if (!hasRoutePermission(context.identity, "project:update", Boolean(this.workspaceAuth))) {
         context.sendJson(403, { error: "Forbidden: insufficient permissions." }); return true;
       }
-      if (!await this.projects.exists(context.identity.tenantId, modelId)) {
-        context.sendJson(404, { error: "Project not found." }); return true;
-      }
+      const auth = await this.ensureProjectAuthorized(context, modelId);
+      if (!auth.ok) return true;
+      if (await checkArchived(modelId)) return true;
       let body: unknown;
       try { body = await context.parseJsonBody(); }
       catch { context.sendJson(400, { error: "Invalid JSON request body." }); return true; }
@@ -370,7 +474,7 @@ export class ArchitectureApiRoutes implements AuthenticatedRouteExtension {
       if (!validExpectedModel(model)) {
         context.sendJson(400, { error: "expectedModel must contain at least one valid, explicit observability requirement." }); return true;
       }
-      const saved = await this.projects.saveExpectedModel(context.identity.tenantId, modelId, context.identity.userId, model);
+      const saved = await this.projects.saveExpectedModel(context.identity.tenantId, modelId, context.identity.userId, model, ...(auth.auditContext ? [auth.auditContext] : []));
       if (!saved) { context.sendJson(404, { error: "Project not found." }); return true; }
       context.sendJson(200, { projectId: modelId, saved: true });
       return true;

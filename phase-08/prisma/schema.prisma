@@ -22,6 +22,8 @@ model Tenant {
   projectAdoptions        ProjectOrganizationAdoption[]
   organizationAuditEvents OrganizationAuditEvent[]
   remediationExecutions  RemediationExecution[]
+  personalUser            IdentityUser?                 @relation("IdentityUserPersonalTenant")
+  authSessions            AuthSession[]
 
   @@map("tenants")
 }
@@ -45,10 +47,11 @@ model Project {
   organizationId String?  @map("organization_id") @db.Uuid
   name           String
   repositoryUrl  String?  @map("repository_url")
-  expectedModel  Json?    @map("expected_model")
-  targetConfig   Json?    @map("target_config")
-  createdAt      DateTime @default(now()) @map("created_at")
-  updatedAt      DateTime @updatedAt @map("updated_at")
+  expectedModel  Json?     @map("expected_model")
+  targetConfig   Json?     @map("target_config")
+  archivedAt     DateTime? @map("archived_at")
+  createdAt      DateTime  @default(now()) @map("created_at")
+  updatedAt      DateTime  @updatedAt @map("updated_at")
 
   tenant                   Tenant                        @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   organization             Organization?                 @relation(fields: [organizationId], references: [id], onDelete: Restrict)
@@ -61,9 +64,11 @@ model Project {
   githubRepositoryBindings ProjectGitHubRepository[]
   remediationExecutions   RemediationExecution[]
 
-  @@unique([tenantId, name])
+  // Partial unique indexes uq_projects_org_name and uq_projects_legacy_tenant_name are SQL-managed.
   @@unique([tenantId, id])
   @@unique([tenantId, organizationId, id], map: "uq_projects_tenant_org_id")
+  @@index([tenantId, archivedAt, createdAt(sort: Desc)], map: "idx_projects_tenant_archived_created")
+  @@index([organizationId, archivedAt, createdAt(sort: Desc)], map: "idx_projects_org_archived_created")
   @@map("projects")
 }
 
@@ -72,6 +77,8 @@ model Scan {
   tenantId       String    @map("tenant_id")
   organizationId String?   @map("organization_id") @db.Uuid
   projectId      String    @map("project_id")
+  recordOrigin   String?   @map("record_origin")
+  sourceScanId   String?   @map("source_scan_id") @db.Uuid
   status         String // "pending" | "running" | "completed" | "failed"
   triggeredById  String?   @map("triggered_by_id")
   startedAt      DateTime? @map("started_at")
@@ -199,6 +206,7 @@ model Remediation {
   heartbeatAt    DateTime? @map("heartbeat_at")
   leaseExpiresAt DateTime? @map("lease_expires_at")
   nextAttemptAt  DateTime? @map("next_attempt_at")
+  archivedAt     DateTime? @map("archived_at")
 
   createdAt DateTime @default(now()) @map("created_at")
   updatedAt DateTime @updatedAt @map("updated_at")
@@ -221,6 +229,7 @@ model Remediation {
   @@unique([tenantId, id])
   @@unique([tenantId, organizationId, projectId, id], map: "uq_remediations_execution_scope")
   @@index([tenantId, projectId, createdAt(sort: Desc)], map: "idx_remediations_tenant_project")
+  @@index([tenantId, projectId, archivedAt, createdAt(sort: Desc)], map: "idx_remediations_project_archived_created")
   @@index([tenantId, scanId], map: "idx_remediations_tenant_scan")
   @@index([status], map: "idx_remediations_status")
   @@index([leaseExpiresAt], map: "idx_remediations_lease_expires")
@@ -238,10 +247,13 @@ model IdentityUser {
   displayName         String?   @map("display_name")
   email               String?
   emailVerifiedAt     DateTime? @map("email_verified_at")
+  personalTenantId    String?   @unique(map: "uq_identity_users_personal_tenant") @map("personal_tenant_id")
   createdAt           DateTime  @default(now()) @map("created_at")
   updatedAt           DateTime  @updatedAt @map("updated_at")
   lastAuthenticatedAt DateTime? @map("last_authenticated_at")
 
+  personalTenant       Tenant?                       @relation("IdentityUserPersonalTenant", fields: [personalTenantId], references: [id], onDelete: Restrict, map: "identity_users_personal_tenant_fkey")
+  authSessions         AuthSession[]
   externalIdentities   ExternalIdentity[]
   memberships          OrganizationMember[]          @relation("MemberUser")
   createdOrganizations Organization[]                @relation("OrganizationCreator")
@@ -422,6 +434,8 @@ model ProjectGitHubRepository {
   githubRepositoryId          BigInt    @map("github_repository_id")
   ownerLogin                  String    @map("owner_login") @db.VarChar(100)
   repositoryName              String    @map("repository_name") @db.VarChar(100)
+  selectedBranch              String?   @map("selected_branch") @db.VarChar(255)
+  defaultBranch               String?   @map("default_branch") @db.VarChar(255)
   status                      String    @default("active") @db.VarChar(16)
   connectedByIdentityUserId   String    @map("connected_by_identity_user_id") @db.Uuid
   createdAt                   DateTime  @default(now()) @map("created_at")
@@ -553,7 +567,9 @@ model GitHubConnectIntent {
   organizationId           String    @map("organization_id") @db.Uuid
   initiatedByIdentityUserId String  @map("initiated_by_identity_user_id") @db.Uuid
   stateHash                String    @unique(map: "uq_github_connect_intents_state_hash") @map("state_hash") @db.Char(64)
+  status                   String    @default("pending") @db.VarChar(32)
   expiresAt                DateTime  @map("expires_at")
+  requestedAt              DateTime? @map("requested_at")
   consumedAt               DateTime? @map("consumed_at")
   createdAt                DateTime  @default(now()) @map("created_at")
 
@@ -561,6 +577,7 @@ model GitHubConnectIntent {
   initiatedBy  IdentityUser @relation("GitHubConnectInitiator", fields: [initiatedByIdentityUserId], references: [id], onDelete: Restrict, map: "github_connect_intents_user_fkey")
 
   @@index([organizationId, expiresAt], map: "idx_github_connect_intents_org_expiry")
+  @@index([organizationId, status, expiresAt], map: "idx_github_connect_intents_org_status")
   @@index([initiatedByIdentityUserId, expiresAt], map: "idx_github_connect_intents_user_expiry")
   @@index([expiresAt], map: "idx_github_connect_intents_expiry")
   @@map("github_connect_intents")
@@ -589,4 +606,42 @@ model GitHubWebhookDelivery {
   @@index([status, receivedAt], map: "idx_github_webhook_status_received")
   @@index([receivedAt], map: "idx_github_webhook_received")
   @@map("github_webhook_deliveries")
+}
+
+model OAuthAuthState {
+  id                String    @id @default(uuid()) @db.Uuid
+  provider          String    @db.VarChar(32)
+  stateHash         String    @unique(map: "uq_oauth_auth_states_state_hash") @map("state_hash") @db.Char(64)
+  flowNonceHash     String    @map("flow_nonce_hash") @db.Char(64)
+  codeChallengeHash String    @map("code_challenge_hash") @db.Char(64)
+  returnPath        String    @map("return_path") @db.VarChar(256)
+  expiresAt         DateTime  @map("expires_at")
+  consumedAt        DateTime? @map("consumed_at")
+  createdAt         DateTime  @default(now()) @map("created_at")
+
+  @@index([expiresAt], map: "idx_oauth_auth_states_expiry")
+  @@map("oauth_auth_states")
+}
+
+model AuthSession {
+  id             String    @id @default(uuid()) @db.Uuid
+  tokenHash      String    @unique(map: "uq_auth_sessions_token_hash") @map("token_hash") @db.Char(64)
+  csrfTokenHash  String    @map("csrf_token_hash") @db.Char(64)
+  identityUserId String    @map("identity_user_id") @db.Uuid
+  tenantId       String    @map("tenant_id")
+  issuer         String
+  subject        String
+  authProvider   String    @map("auth_provider") @db.VarChar(32)
+  displayName    String?   @map("display_name")
+  createdAt      DateTime  @default(now()) @map("created_at")
+  expiresAt      DateTime  @map("expires_at")
+  lastSeenAt     DateTime  @default(now()) @map("last_seen_at")
+  revokedAt      DateTime? @map("revoked_at")
+
+  user   IdentityUser @relation(fields: [identityUserId], references: [id], onDelete: Restrict, map: "auth_sessions_user_fkey")
+  tenant Tenant       @relation(fields: [tenantId], references: [id], onDelete: Restrict, map: "auth_sessions_tenant_fkey")
+
+  @@index([identityUserId, revokedAt, expiresAt], map: "idx_auth_sessions_user_active")
+  @@index([expiresAt], map: "idx_auth_sessions_expiry")
+  @@map("auth_sessions")
 }

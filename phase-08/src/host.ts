@@ -3,11 +3,22 @@ import { isIP } from "node:net";
 import { randomUUID } from "node:crypto";
 import { assertExecutionArtifactImmutabilityTrigger, type ExecutionArtifactTriggerCatalogRow } from "./db/execution-artifact-integrity.js";
 import { CloudPilotApiServer } from "../../phase-06/src/api/server.js";
-import type { AuthenticatedRouteExtension } from "../../phase-06/src/api/server.js";
+import type { AuthenticatedRouteExtension, PublicRouteExtension } from "../../phase-06/src/api/server.js";
 import { JwtVerifierConfig } from "../../phase-06/src/auth/jwt-verifier.js";
 import { BoundedScanRunner } from "../../phase-06/src/jobs/scan-runner.js";
+import { resolveTelemetryNetworkPolicyFromEnv } from "../../phase-01/demo-service/src/telemetry-network-policy.js";
+import {
+  resolveAuthConfigurationFromEnvironment,
+  type AuthProviderEnvironment,
+  type ResolvedAuthConfiguration
+} from "./auth/auth-providers.js";
+import { GITHUB_OAUTH_ISSUER } from "./auth/github-oauth-client.js";
+import { DatabaseSessionService } from "./auth/session-service.js";
+import { GitHubAccountProvisioningService } from "./identity/github-provisioning-service.js";
+import { PublicAuthApiRoutes } from "./api/auth-routes.js";
 import { RemediationProposalApiRoutes } from "./api/remediation-proposal-api.js";
 import { RemediationReconciliationApiRoutes } from "./api/remediation-reconciliation-api.js";
+import { PrismaResourceLifecycleService, ResourceLifecycleApiRoutes } from "./api/resource-lifecycle-api.js";
 import { PrismaRemediationProposalRepository } from "./api/remediation-proposal-repo.js";
 import { IdentityOrganizationApiRoutes } from "./api/identity-organization-api.js";
 import { OrganizationAuthorizationApiRoutes } from "./api/organization-authorization-api.js";
@@ -16,6 +27,7 @@ import { PrismaIdentityResolver } from "./identity/identity-resolver.js";
 import { PrismaOrganizationService } from "./organizations/organization-service.js";
 import { PrismaOrganizationAuthorizationService } from "./organizations/authorization-service.js";
 import { PrismaProjectAdoptionService } from "./organizations/project-adoption-service.js";
+import { PrismaWorkspaceAuthorizationService } from "./organizations/workspace-authorization.js";
 import { RemediationJobRepository } from "./jobs/remediation-repo.js";
 import { PrismaRemediationExecutionLifecycle } from "./jobs/remediation-execution-lifecycle.js";
 import { GitHubRepositoryApiRoutes, PrismaGitHubRepositoryStore } from "./api/github-repository-api.js";
@@ -33,6 +45,7 @@ import { EnvironmentGitHubAppCredentialProvider, type GitHubAppCredentialProvide
 import { GitHubAppTokenService } from "./github/app-token-service.js";
 import { GitHubExecutionCapabilityService } from "./github/github-execution-capability.js";
 import { ContentsReadInstallationTokenService } from "./github/contents-read-token-service.js";
+import { GitHubAppProjectOnboardingReader } from "./github/repository-onboarding-reader.js";
 import { GitHubTrustedRepositorySnapshotReader } from "./github/trusted-repository-snapshot-reader.js";
 import { RemediationExecutionArtifactPreparationService } from "./remediation/execution-artifact-preparation.js";
 import { TrustedClaimExecutionContextService } from "./remediation/trusted-claim-execution-context.js";
@@ -43,8 +56,14 @@ import { ArtifactOnlyGitHubDraftPrPublisher } from "./remediation/artifact-only-
 import { ArtifactOnlyExecutionOrchestrator } from "./remediation/artifact-only-execution-orchestrator.js";
 import { ArtifactOnlyExecutionRecoveryService } from "./remediation/artifact-only-execution-recovery.js";
 import { ArtifactOnlyRemediationWorker } from "./jobs/artifact-only-remediation-worker.js";
+import { WorkerStatusApiRoutes } from "./api/worker-status-api.js";
 import { GitHubAppInstallationVerifier } from "./github/installation-verifier.js";
 import { GitHubInstallationCallbackService, PrismaGitHubInstallationCallbackStore } from "./github/installation-callback.js";
+import { GitHubAppUserOAuthClient, readGitHubAppOAuthConfigFromEnv } from "./github/app-user-oauth.js";
+import { PrismaGitHubInstallationLifecycleStore } from "./github/installation-lifecycle.js";
+import { GitHubWebhookApiRoutes } from "./api/github-webhook-api.js";
+import { WorkspaceGitHubImportService } from "./organizations/workspace-github-import-service.js";
+import { WorkspaceGitHubImportApi } from "./api/workspace-github-import-api.js";
 import { GitHubInstallationRepositoryClient, MetadataInstallationTokenService, PrismaInstallationDiscoveryAuthorization } from "./github/repository-discovery.js";
 import { GitHubInstallationRepositoriesApi } from "./api/github-installation-repositories-api.js";
 import { ProjectGitHubBindingApi } from "./api/project-github-binding-api.js";
@@ -55,7 +74,7 @@ import {
   type TrustedOrganizationGitHubAuthorizationService
 } from "./github/organization-authorization-contract.js";
 
-export interface HostEnvironment {
+export interface HostEnvironment extends AuthProviderEnvironment {
   DATABASE_URL?: string;
   GITHUB_TOKEN?: string;
   GITHUB_API_BASE_URL?: string;
@@ -63,11 +82,20 @@ export interface HostEnvironment {
   GITHUB_APP_SLUG?: string;
   GITHUB_APP_PRIVATE_KEY?: string;
   GITHUB_APP_WEBHOOK_SECRET?: string;
+  GITHUB_APP_CLIENT_ID?: string;
+  GITHUB_APP_CLIENT_SECRET?: string;
+  GITHUB_APP_OAUTH_REDIRECT_URI?: string;
   CLOUDPILOT_GITHUB_CONNECT_INTENT_TTL_SECONDS?: string;
   CLOUDPILOT_ENABLE_REMEDIATION_WORKER?: string;
+  CLOUDPILOT_WORKER_STOP_FILE?: string;
+  CLOUDPILOT_WORKER_PAUSE_FILE?: string;
   CLOUDPILOT_IDENTITY_PROVISIONING_ENABLED?: string;
   CLOUDPILOT_ORGANIZATION_CREATION_ENABLED?: string;
   CLOUDPILOT_MAX_ORGANIZATIONS_PER_USER?: string;
+  CLOUDPILOT_TELEMETRY_NETWORK_MODE?: string;
+  CLOUDPILOT_TELEMETRY_ALLOWED_LOCAL_TARGETS?: string;
+  CLOUDPILOT_TELEMETRY_ALLOWED_PRIVATE_TARGETS?: string;
+  CLOUDPILOT_TELEMETRY_ALLOWED_PUBLIC_PORTS?: string;
   PORT?: string;
   HOST?: string;
   NODE_ENV?: string;
@@ -111,7 +139,16 @@ export class CloudPilotApplicationHost {
   start(): Promise<number> {
     if (this.stopTask) return Promise.reject(new Error("CloudPilot host has already been stopped."));
     if (this.startTask) return this.startTask;
-    this.startTask = this.startInternal();
+    if (this.remediationWorkerEnabled) return Promise.reject(new Error("Start the enabled remediation worker with the dedicated worker entry point."));
+    this.startTask = this.startInternal(false);
+    return this.startTask;
+  }
+
+  startWorkerOnly(): Promise<number> {
+    if (this.stopTask) return Promise.reject(new Error("CloudPilot host has already been stopped."));
+    if (this.startTask) return this.startTask;
+    if (!this.remediationWorkerEnabled) return Promise.reject(new Error("Remediation worker requires explicit deployment enablement."));
+    this.startTask = this.startInternal(true);
     return this.startTask;
   }
 
@@ -126,17 +163,19 @@ export class CloudPilotApplicationHost {
     return this.stopTask;
   }
 
-  private async startInternal(): Promise<number> {
+  private async startInternal(workerOnly: boolean): Promise<number> {
     try {
       await this.database.connect();
       await this.database.verify();
-      if (this.remediationWorkerEnabled) {
+      if (workerOnly) {
         if (!this.artifactOnlyRemediationWorker) throw new Error("Approved-artifact worker composition is unavailable.");
         await this.githubAppCredentialProvider.getAppAuthenticationCredentials();
       }
-      const boundPort = await this.api.start(this.port, this.bindAddress);
-      if (this.remediationWorkerEnabled) this.artifactOnlyRemediationWorker!.start(`cloudpilot:${randomUUID()}`);
-      return boundPort;
+      if (workerOnly) {
+        this.artifactOnlyRemediationWorker!.start(`cloudpilot:${randomUUID()}`);
+        return 0;
+      }
+      return await this.api.start(this.port, this.bindAddress);
     } catch (cause) {
       try {
         await this.cleanup();
@@ -222,6 +261,12 @@ function githubConnectIntentLifetimeSeconds(value: string | undefined): number {
   return seconds;
 }
 
+function isResolvedAuthConfiguration(
+  value: JwtVerifierConfig | ResolvedAuthConfiguration
+): value is ResolvedAuthConfiguration {
+  return "acceptedIssuers" in value && "session" in value;
+}
+
 function validateJwtConfig(config: JwtVerifierConfig): void {
   if (!config || typeof config.expectedIssuer !== "string" || !config.expectedIssuer.trim() ||
       typeof config.expectedAudience !== "string" || !config.expectedAudience.trim()) {
@@ -237,10 +282,44 @@ function validateJwtConfig(config: JwtVerifierConfig): void {
  * starts itself: callers must explicitly call host.start() and host.stop().
  */
 export function createCloudPilotHostFromEnvironment(
-  jwtConfig: JwtVerifierConfig,
+  authInput: JwtVerifierConfig | ResolvedAuthConfiguration,
   env: HostEnvironment = process.env as HostEnvironment
 ): CloudPilotApplicationHost {
-  validateJwtConfig(jwtConfig);
+  let resolvedAuth: ResolvedAuthConfiguration;
+  if (isResolvedAuthConfiguration(authInput)) {
+    if (authInput.jwtConfig) validateJwtConfig(authInput.jwtConfig);
+    if (!authInput.jwtConfig && !authInput.githubOAuth) {
+      throw new Error("At least one authentication provider (Microsoft Entra OIDC or GitHub OAuth) must be configured.");
+    }
+    resolvedAuth = authInput;
+  } else {
+    validateJwtConfig(authInput);
+    const hasCustomGitHub = Boolean(env.GITHUB_OAUTH_CLIENT_ID || env.GITHUB_OAUTH_CLIENT_SECRET || env.GITHUB_OAUTH_CALLBACK_URL);
+    if (hasCustomGitHub) {
+      const envAuth = resolveAuthConfigurationFromEnvironment(env);
+      resolvedAuth = {
+        ...envAuth,
+        jwtConfig: authInput,
+        acceptedIssuers: new Set([authInput.expectedIssuer, ...(envAuth.githubOAuth ? [GITHUB_OAUTH_ISSUER] : [])]),
+        primaryIssuer: authInput.expectedIssuer
+      };
+    } else {
+      const isProduction = env.NODE_ENV?.trim().toLowerCase() === "production";
+      resolvedAuth = {
+        jwtConfig: authInput,
+        githubSelfServiceProvisioningEnabled: false,
+        acceptedIssuers: new Set([authInput.expectedIssuer]),
+        primaryIssuer: authInput.expectedIssuer,
+        session: {
+          ttlSeconds: 8 * 60 * 60,
+          cookieSecure: isProduction,
+          allowedOrigins: isProduction ? [] : ["http://localhost:5173", "http://127.0.0.1:5173"],
+          frontendBaseUrl: isProduction ? "" : "http://localhost:5173"
+        }
+      };
+    }
+  }
+
   const databaseUrl = requiredDatabaseUrl(env.DATABASE_URL);
   const rawWorkerFlag = env.CLOUDPILOT_ENABLE_REMEDIATION_WORKER;
   if (rawWorkerFlag !== undefined && rawWorkerFlag !== "true" && rawWorkerFlag !== "false") {
@@ -262,18 +341,49 @@ export function createCloudPilotHostFromEnvironment(
   const connectIntentLifetimeSeconds = githubConnectIntentLifetimeSeconds(env.CLOUDPILOT_GITHUB_CONNECT_INTENT_TTL_SECONDS);
   const port = requiredPort(env.PORT);
   const bindAddress = requiredBindAddress(env.HOST);
+  const telemetryNetworkPolicy = resolveTelemetryNetworkPolicyFromEnv(env);
+  const expectedIssuer = resolvedAuth.primaryIssuer;
+  const acceptedIssuers = resolvedAuth.acceptedIssuers;
 
   const prisma = new PrismaClient({ datasources: { db: { url: databaseUrl } } });
+  const publicRouteExtensions: PublicRouteExtension[] = [];
   const routeExtensions: AuthenticatedRouteExtension[] = [];
+  const sessionService = new DatabaseSessionService(prisma, resolvedAuth.session);
+  const githubProvisioningService = new GitHubAccountProvisioningService(prisma);
+  publicRouteExtensions.push(new PublicAuthApiRoutes({
+    prisma,
+    authConfig: resolvedAuth,
+    sessionService,
+    provisioningService: githubProvisioningService
+  }));
+
+  routeExtensions.push(new WorkerStatusApiRoutes());
   const identityResolver = new PrismaIdentityResolver(prisma);
   const organizationAuthorization = new PrismaOrganizationAuthorizationService(prisma);
+  const workspaceAuthorization = new PrismaWorkspaceAuthorizationService(prisma, identityResolver, {
+    expectedIssuer,
+    acceptedIssuers,
+    allowFirstUseProvisioning: allowIdentityProvisioning
+  });
   const githubAppCredentialProvider = new EnvironmentGitHubAppCredentialProvider(env);
   const githubAppTokenService = new GitHubAppTokenService(githubAppCredentialProvider);
+  const githubAppOAuthConfig = readGitHubAppOAuthConfigFromEnv(env);
+  const githubAppUserOAuthClient = githubAppOAuthConfig ? new GitHubAppUserOAuthClient(githubAppOAuthConfig) : undefined;
+  const discoveryTokens = new MetadataInstallationTokenService(githubAppCredentialProvider);
+  const contentsReadTokens = new ContentsReadInstallationTokenService(githubAppCredentialProvider);
+  const installationVerifier = new GitHubAppInstallationVerifier(githubAppCredentialProvider);
+  const installationLifecycle = new PrismaGitHubInstallationLifecycleStore(prisma, [
+    githubAppTokenService,
+    discoveryTokens,
+    contentsReadTokens
+  ]);
+  publicRouteExtensions.push(new GitHubWebhookApiRoutes(githubAppCredentialProvider, installationLifecycle));
   routeExtensions.push(new IdentityOrganizationApiRoutes(
     identityResolver,
     new PrismaOrganizationService(prisma),
     {
-      expectedIssuer: jwtConfig.expectedIssuer,
+      expectedIssuer,
+      acceptedIssuers,
       allowFirstUseProvisioning: allowIdentityProvisioning,
       organizationCreationEnabled,
       perUserOrganizationLimit
@@ -283,7 +393,7 @@ export function createCloudPilotHostFromEnvironment(
     identityResolver,
     organizationAuthorization,
     new PrismaProjectAdoptionService(prisma),
-    { expectedIssuer: jwtConfig.expectedIssuer, allowFirstUseProvisioning: allowIdentityProvisioning }
+    { expectedIssuer, acceptedIssuers, allowFirstUseProvisioning: allowIdentityProvisioning }
   ));
   routeExtensions.push(new GitHubConnectIntentApiRoutes(
     identityResolver,
@@ -292,45 +402,71 @@ export function createCloudPilotHostFromEnvironment(
       appSlug: configuredGitHubAppSlug,
       lifetimeSeconds: connectIntentLifetimeSeconds
     }),
-    { expectedIssuer: jwtConfig.expectedIssuer, allowFirstUseProvisioning: allowIdentityProvisioning }
+    { expectedIssuer, acceptedIssuers, allowFirstUseProvisioning: allowIdentityProvisioning }
   ));
   const callbackService = new GitHubInstallationCallbackService(
     new PrismaGitHubInstallationCallbackStore(prisma, organizationAuthorization),
     organizationAuthorization,
-    new GitHubAppInstallationVerifier(githubAppCredentialProvider)
+    installationVerifier,
+    undefined,
+    githubAppUserOAuthClient,
+    installationLifecycle
   );
   routeExtensions.push(new GitHubInstallationCallbackApiRoutes(identityResolver, callbackService, {
-    expectedIssuer: jwtConfig.expectedIssuer,
+    expectedIssuer,
+    acceptedIssuers,
     allowFirstUseProvisioning: allowIdentityProvisioning
   }));
-  const discoveryTokens = new MetadataInstallationTokenService(githubAppCredentialProvider);
+  const discoveryClient = new GitHubInstallationRepositoryClient(discoveryTokens, undefined, undefined, contentsReadTokens);
   routeExtensions.push(new GitHubInstallationRepositoriesApi(
     identityResolver,
     new PrismaInstallationDiscoveryAuthorization(prisma),
-    new GitHubInstallationRepositoryClient(discoveryTokens),
-    { expectedIssuer: jwtConfig.expectedIssuer, allowFirstUseProvisioning: allowIdentityProvisioning }
+    discoveryClient,
+    {
+      expectedIssuer,
+      acceptedIssuers,
+      allowFirstUseProvisioning: allowIdentityProvisioning,
+      verifier: installationVerifier,
+      lifecycle: installationLifecycle
+    }
   ));
   routeExtensions.push(new ProjectGitHubBindingApi(
     identityResolver,
-    new ProjectGitHubBindingService(prisma,new GitHubInstallationRepositoryClient(discoveryTokens)),
-    { expectedIssuer: jwtConfig.expectedIssuer, allowFirstUseProvisioning: allowIdentityProvisioning }
+    new ProjectGitHubBindingService(prisma, discoveryClient),
+    { expectedIssuer, acceptedIssuers, allowFirstUseProvisioning: allowIdentityProvisioning }
   ));
-  routeExtensions.push(new ArchitectureApiRoutes(new PrismaArchitectureProjectStore(prisma)));
+  routeExtensions.push(new WorkspaceGitHubImportApi(
+    identityResolver,
+    new WorkspaceGitHubImportService(prisma, discoveryClient, installationVerifier, installationLifecycle),
+    { expectedIssuer, acceptedIssuers, allowFirstUseProvisioning: allowIdentityProvisioning }
+  ));
+  const onboardingReader = new GitHubAppProjectOnboardingReader(prisma, contentsReadTokens, identityResolver, expectedIssuer, undefined, undefined, acceptedIssuers);
+  routeExtensions.push(new ResourceLifecycleApiRoutes(
+    new PrismaResourceLifecycleService(prisma, identityResolver, expectedIssuer, acceptedIssuers)
+  ));
+  routeExtensions.push(new ArchitectureApiRoutes(
+    new PrismaArchitectureProjectStore(prisma),
+    undefined,
+    undefined,
+    onboardingReader,
+    workspaceAuthorization,
+    telemetryNetworkPolicy
+  ));
   // Repository metadata routes are available independently of worker execution.
-  routeExtensions.push(new GitHubRepositoryApiRoutes(new PrismaGitHubRepositoryStore(prisma)));
+  routeExtensions.push(new GitHubRepositoryApiRoutes(new PrismaGitHubRepositoryStore(prisma), workspaceAuthorization));
   // Human proposal review remains available with execution disabled; only the
   // explicit host worker flag activates the approved-artifact execution path.
   const trustedSnapshotReader = new GitHubTrustedRepositorySnapshotReader(
     prisma,
-    new ContentsReadInstallationTokenService(githubAppCredentialProvider)
+    contentsReadTokens
   );
   const proposalRepository = new PrismaRemediationProposalRepository(prisma, trustedSnapshotReader);
   const artifactPreparationService = new RemediationExecutionArtifactPreparationService(
-    proposalRepository, identityResolver, jwtConfig.expectedIssuer
+    proposalRepository, identityResolver, expectedIssuer, acceptedIssuers
   );
   const executionAuthorizationService = new RemediationExecutionAuthorizationService(
     identityResolver, new PrismaRemediationExecutionAuthorizationRepository(prisma), trustedSnapshotReader,
-    jwtConfig.expectedIssuer
+    expectedIssuer, undefined, acceptedIssuers
   );
   const trustedClaimExecutionContextService = new TrustedClaimExecutionContextService(prisma);
   const githubExecutionCapabilityService = new GitHubExecutionCapabilityService(
@@ -370,20 +506,26 @@ export function createCloudPilotHostFromEnvironment(
   routeExtensions.push(new RemediationProposalApiRoutes(
     identityResolver,
     proposalRepository,
-    { expectedIssuer: jwtConfig.expectedIssuer },
+    { expectedIssuer, acceptedIssuers },
     artifactPreparationService
   ));
   routeExtensions.push(new RemediationReconciliationApiRoutes(
     identityResolver,
     remediationExecutionPersistenceService,
     prisma,
-    { expectedIssuer: jwtConfig.expectedIssuer }
+    { expectedIssuer, acceptedIssuers }
   ));
   const api = new CloudPilotApiServer({
     prisma,
-    jwtConfig,
-    scanRunner: new BoundedScanRunner(prisma, { autoStart: false }),
-    routeExtensions
+    ...(resolvedAuth.jwtConfig ? { jwtConfig: resolvedAuth.jwtConfig } : {}),
+    ...(resolvedAuth.githubOAuth ? { sessionAuthenticator: sessionService } : {}),
+    allowedOrigins: resolvedAuth.session.allowedOrigins,
+    scanRunner: new BoundedScanRunner(prisma, { autoStart: false, telemetryNetworkPolicy }),
+    telemetryNetworkPolicy,
+    publicRouteExtensions,
+    routeExtensions,
+    workspaceAuthorizer: workspaceAuthorization,
+    requireWorkspaceAuthorizer: true
   });
   const database: HostDatabaseLifecycle = {
     connect: () => prisma.$connect(),
@@ -429,6 +571,15 @@ export function createCloudPilotHostFromEnvironment(
         WHERE trg.tgname = 'trg_remediations_execution_artifact_immutable'
       `;
       assertExecutionArtifactImmutabilityTrigger(artifactTrigger);
+      const requiredLockHelpers = [
+        "cloudpilot_lock_active_organization", "cloudpilot_lock_active_member",
+        "cloudpilot_lock_active_actor_for_update", "cloudpilot_lock_scoped_finding",
+        "cloudpilot_lock_active_binding_installation",
+        "cloudpilot_github_record_webhook_delivery",
+        "cloudpilot_github_finalize_webhook_delivery",
+        "cloudpilot_github_sync_installation_status",
+        "cloudpilot_github_revoke_installation_repositories"
+      ];
       const lockHelpers = await prisma.$queryRaw<Array<{ function_name: string; security_definer: boolean;
         configuration: string[] | null; owner_name: string; executable: boolean }>>`
         SELECT proc.proname AS function_name, proc.prosecdef AS security_definer,
@@ -437,17 +588,8 @@ export function createCloudPilotHostFromEnvironment(
         FROM pg_catalog.pg_proc AS proc
         JOIN pg_catalog.pg_namespace AS ns ON ns.oid = proc.pronamespace
         JOIN pg_catalog.pg_roles AS owner ON owner.oid = proc.proowner
-        WHERE ns.nspname = 'public' AND proc.proname = ANY(ARRAY[
-          'cloudpilot_lock_active_organization', 'cloudpilot_lock_active_member',
-          'cloudpilot_lock_active_actor_for_update', 'cloudpilot_lock_scoped_finding',
-          'cloudpilot_lock_active_binding_installation'
-        ])
+        WHERE ns.nspname = 'public' AND proc.proname = ANY(${requiredLockHelpers}::text[])
       `;
-      const requiredLockHelpers = [
-        "cloudpilot_lock_active_organization", "cloudpilot_lock_active_member",
-        "cloudpilot_lock_active_actor_for_update", "cloudpilot_lock_scoped_finding",
-        "cloudpilot_lock_active_binding_installation"
-      ];
       if (lockHelpers.length !== requiredLockHelpers.length || requiredLockHelpers.some((name) => {
         const helper = lockHelpers.find((candidate) => candidate.function_name === name);
         return !helper || !helper.security_definer || helper.owner_name !== "cloudpilot_migrator" || !helper.executable ||

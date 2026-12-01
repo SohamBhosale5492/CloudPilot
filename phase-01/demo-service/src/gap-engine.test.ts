@@ -906,3 +906,52 @@ test("evaluateLogGap evaluates structured JSON logs, missing fields, empty logs,
   );
   assert.equal(unknownFinding.outcome, "unknown");
 });
+
+test("health inspection + gap engine: classifies 200 as pass, 404 as gap, 503 as unknown, and network failure as unknown", async () => {
+  const { inspectHealthCheck } = await import("./inspectors.js");
+  const req: ExpectedHealthCheckRequirement = {
+    id: "order_service_readiness_health",
+    signal: "health",
+    kind: "http",
+    endpoint: "/ready"
+  };
+  const baseUrl = "http://health.example.com:4002";
+
+  const ev200 = await inspectHealthCheck({
+    baseUrl,
+    requirement: req,
+    collectedAt: NOW,
+    fetchImpl: async () => new Response('{"status":"READY"}', { status: 200 })
+  });
+  const f200 = evaluateGap(req, ev200, { maxHealthEvidenceAgeMs: FIVE_MINUTES_MS, evaluatedAt: NOW });
+  assert.equal(f200.outcome, "pass");
+  assert.equal(f200.evidenceProvenance.target, "http://health.example.com:4002/ready");
+
+  const ev404 = await inspectHealthCheck({
+    baseUrl,
+    requirement: req,
+    collectedAt: NOW,
+    fetchImpl: async () => new Response('{"status":"NOT_CONFIGURED"}', { status: 404 })
+  });
+  const f404 = evaluateGap(req, ev404, { maxHealthEvidenceAgeMs: FIVE_MINUTES_MS, evaluatedAt: NOW });
+  assert.equal(f404.outcome, "gap");
+  assert.equal(f404.evidenceProvenance.target, "http://health.example.com:4002/ready");
+
+  const ev503 = await inspectHealthCheck({
+    baseUrl,
+    requirement: req,
+    collectedAt: NOW,
+    fetchImpl: async () => new Response('{"status":"DEGRADED"}', { status: 503 })
+  });
+  const f503 = evaluateGap(req, ev503, { maxHealthEvidenceAgeMs: FIVE_MINUTES_MS, evaluatedAt: NOW });
+  assert.equal(f503.outcome, "unknown");
+
+  const evNet = await inspectHealthCheck({
+    baseUrl,
+    requirement: req,
+    collectedAt: NOW,
+    fetchImpl: async () => { throw new Error("connect ECONNREFUSED"); }
+  });
+  const fNet = evaluateGap(req, evNet, { maxHealthEvidenceAgeMs: FIVE_MINUTES_MS, evaluatedAt: NOW });
+  assert.equal(fNet.outcome, "unknown");
+});

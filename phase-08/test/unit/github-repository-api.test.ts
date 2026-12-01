@@ -93,14 +93,14 @@ test("disconnect is auditable through the store and concurrent updates return a 
   assert.doesNotMatch(JSON.stringify(conflict.response.body), /github\.com|token/i);
 });
 
-test("Prisma store updates only the tenant-owned project and appends audit atomically", async () => {
+test("Prisma store updates only the organization-adopted tenant-owned project and appends audit atomically", async () => {
   const events: unknown[] = [];
   let storedUrl: string | null = null;
   const tx = {
     project: {
       async findFirst(args: unknown) {
-        assert.deepEqual(args, { where: { id: "p1", tenantId: "tenant-a" }, select: { id: true, repositoryUrl: true } });
-        return { id: "p1", repositoryUrl: storedUrl };
+        assert.deepEqual(args, { where: { id: "p1", tenantId: "tenant-a" }, select: { id: true, organizationId: true, repositoryUrl: true } });
+        return { id: "p1", organizationId: "org-1", repositoryUrl: storedUrl };
       },
       async updateMany(args: { where: { repositoryUrl: string | null; tenantId: string; id: string }; data: { repositoryUrl: string } }) {
         assert.deepEqual(args.where, { id: "p1", tenantId: "tenant-a", repositoryUrl: storedUrl });
@@ -116,17 +116,25 @@ test("Prisma store updates only the tenant-owned project and appends audit atomi
   assert.equal(storedUrl, repository.url);
   assert.equal(events.length, 1);
   assert.deepEqual(events[0], { data: {
-    tenantId: "tenant-a", actorId: "actor", action: "PROJECT_GITHUB_REPOSITORY_CONFIGURED", resourceType: "project",
+    tenantId: "tenant-a", organizationId: "org-1", actorId: "actor", action: "PROJECT_GITHUB_REPOSITORY_CONFIGURED", resourceType: "project",
     resourceId: "p1", projectId: "p1", metadataJson: { owner: "example", repository: "service", verified: false }
   } });
   assert.doesNotMatch(JSON.stringify(events), /token|secret|password/i);
+
+  // Unadopted legacy projects are non-enumerating
+  const unadoptedPrisma = {
+    $transaction: async (callback: (client: any) => Promise<unknown>) => callback({
+      project: { async findFirst() { return { id: "p1", organizationId: null, repositoryUrl: null }; } }
+    })
+  } as unknown as PrismaClient;
+  assert.equal(await new PrismaGitHubRepositoryStore(unadoptedPrisma).setRepository("tenant-a", "p1", "actor", repository), "not_found");
 });
 
 test("audit failure rejects repository update transaction instead of reporting success", async () => {
   let transactionCommitted = false;
   const tx = {
     project: {
-      async findFirst() { return { id: "p1", repositoryUrl: null }; },
+      async findFirst() { return { id: "p1", organizationId: "org-1", repositoryUrl: null }; },
       async updateMany() { return { count: 1 }; }
     },
     auditEvent: { async create() { throw new Error("audit unavailable"); } }

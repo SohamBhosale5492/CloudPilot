@@ -5,6 +5,7 @@ import type { FindingSummary } from "../../../phase-07/src/remediation/planner.j
 import { verifyExecutionArtifact, type ArtifactScope } from "../remediation/execution-artifact.js";
 import { withSerializationRetry } from "../remediation/postgres-lock-helpers.js";
 import type { RemediationExecutionLifecycle } from "./remediation-execution-lifecycle.js";
+import { blockingRemediationAttempt } from "../remediation/remediation-attempt-identity.js";
 
 export const REMEDIATION_LEASE_DURATION_MS = 60_000;
 export const REMEDIATION_RETRY_DELAYS_MS = [2_000, 4_000, 8_000] as const;
@@ -166,6 +167,12 @@ export class RemediationJobRepository implements RemediationJobStore {
             AND (r.next_attempt_at IS NULL OR r.next_attempt_at <= clock_timestamp())
             AND r.approval_state = 'approved'
             AND r.execution_artifact IS NOT NULL
+            AND NOT ${blockingRemediationAttempt({
+              organizationId: Prisma.sql`r.organization_id`, repositoryId: Prisma.sql`r.github_repository_id`,
+              requirementId: Prisma.sql`r.plan_snapshot #>> '{finding,requirementId}'`,
+              filePath: Prisma.sql`r.plan_snapshot #>> '{patch,filePath}'`, attemptId: Prisma.sql`r.id`,
+              reviewedPredecessorId: Prisma.sql`r.plan_snapshot #>> '{replacement,proposalId}'`
+            })}
             AND NOT EXISTS (
               SELECT 1 FROM remediation_executions e
               WHERE e.tenant_id = r.tenant_id AND e.organization_id = r.organization_id

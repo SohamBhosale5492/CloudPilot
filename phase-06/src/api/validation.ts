@@ -1,8 +1,14 @@
 import { validateAndSanitizeUrl } from "../../../phase-01/demo-service/src/inspectors.js";
+import {
+  resolveTelemetryNetworkPolicyFromEnv,
+  validateTelemetryUrl,
+  type TelemetryNetworkPolicy
+} from "../../../phase-01/demo-service/src/telemetry-network-policy.js";
 import type { ExpectedObservabilityModel } from "../../../phase-01/demo-service/src/expected-observability.js";
 
 export interface ProjectPayload {
   name: string;
+  organizationId?: string;
   repositoryUrl?: string;
   expectedModel?: unknown;
   targetConfig?: ProjectTargetConfig;
@@ -27,14 +33,19 @@ export interface ProjectTargetConfig {
   healthBaseUrl?: string;
   traceBackendUrl?: string;
   logBackendUrl?: string;
+  logServiceLabel?: string;
   alertBackendUrl?: string;
   metricConfigs?: Record<string, MetricTargetConfig>;
 }
 
-const TARGET_CONFIG_KEYS = new Set(["prometheusBaseUrl", "healthBaseUrl", "traceBackendUrl", "logBackendUrl", "alertBackendUrl", "metricConfigs"]);
+const TARGET_CONFIG_KEYS = new Set(["prometheusBaseUrl", "healthBaseUrl", "traceBackendUrl", "logBackendUrl", "logServiceLabel", "alertBackendUrl", "metricConfigs"]);
+const LOKI_LABEL_PATTERN = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
 const HTTP_METHODS = new Set(["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]);
 
-export function validateProjectTargetConfig(value: unknown): ValidationResult<ProjectTargetConfig> {
+export function validateProjectTargetConfig(
+  value: unknown,
+  policy: TelemetryNetworkPolicy = resolveTelemetryNetworkPolicyFromEnv()
+): ValidationResult<ProjectTargetConfig> {
   if (!isRecord(value)) return { valid: false, error: "targetConfig must be a JSON object." };
   for (const key of Object.keys(value)) {
     if (!TARGET_CONFIG_KEYS.has(key)) return { valid: false, error: `Unsupported telemetry targetConfig field '${key}'.` };
@@ -51,9 +62,20 @@ export function validateProjectTargetConfig(value: unknown): ValidationResult<Pr
     if (parsed.username || parsed.password || Array.from(parsed.searchParams.keys()).some((item) => /token|secret|key|auth|pass|pwd|credential|sig|session|bearer/i.test(item))) {
       return { valid: false, error: `targetConfig.${key} must not contain credentials or secret query parameters.` };
     }
-    const validated = validateAndSanitizeUrl(raw, { allowPrivateIps: true });
+    const validated = validateTelemetryUrl(raw, policy, {
+      rejectCredentials: true,
+      rejectSensitiveQueryParams: true
+    });
     if (!validated.valid || !validated.sanitizedUrl) return { valid: false, error: `Invalid targetConfig.${key}: ${validated.reason ?? "invalid URL"}.` };
     result[key] = validated.sanitizedUrl;
+  }
+
+  if (value.logServiceLabel !== undefined) {
+    if (typeof value.logServiceLabel !== "string" || !value.logServiceLabel.trim() ||
+        value.logServiceLabel.trim().length > 64 || !LOKI_LABEL_PATTERN.test(value.logServiceLabel.trim())) {
+      return { valid: false, error: "targetConfig.logServiceLabel must be a valid Loki label name (letters, numbers, underscores; starting with a letter or underscore)." };
+    }
+    result.logServiceLabel = value.logServiceLabel.trim();
   }
 
   if (value.metricConfigs !== undefined) {
@@ -87,12 +109,25 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-export function validateProjectCreatePayload(body: unknown): ValidationResult<ProjectPayload> {
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+export function validateProjectCreatePayload(
+  body: unknown,
+  policy: TelemetryNetworkPolicy = resolveTelemetryNetworkPolicyFromEnv()
+): ValidationResult<ProjectPayload> {
   if (typeof body !== "object" || body === null) {
     return { valid: false, error: "Request body must be a JSON object." };
   }
 
   const b = body as Record<string, unknown>;
+
+  let organizationId: string | undefined = undefined;
+  if (b.organizationId !== undefined && b.organizationId !== null) {
+    if (typeof b.organizationId !== "string" || !UUID_PATTERN.test(b.organizationId)) {
+      return { valid: false, error: "Field 'organizationId' must be a valid organization UUID." };
+    }
+    organizationId = b.organizationId;
+  }
 
   if (typeof b.name !== "string" || b.name.trim().length === 0) {
     return { valid: false, error: "Field 'name' is required and must be a non-empty string." };
@@ -128,7 +163,7 @@ export function validateProjectCreatePayload(body: unknown): ValidationResult<Pr
 
   let targetConfig: ProjectPayload["targetConfig"] = undefined;
   if (b.targetConfig !== undefined && b.targetConfig !== null) {
-    const validated = validateProjectTargetConfig(b.targetConfig);
+    const validated = validateProjectTargetConfig(b.targetConfig, policy);
     if (!validated.valid || !validated.data) return { valid: false, error: validated.error };
     targetConfig = validated.data;
   }
@@ -137,6 +172,7 @@ export function validateProjectCreatePayload(body: unknown): ValidationResult<Pr
     valid: true,
     data: {
       name: b.name.trim(),
+      ...(organizationId !== undefined ? { organizationId } : {}),
       repositoryUrl,
       expectedModel,
       targetConfig

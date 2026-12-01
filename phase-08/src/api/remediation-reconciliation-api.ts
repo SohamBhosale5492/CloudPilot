@@ -3,7 +3,7 @@ import { PrismaClient, Prisma } from "@prisma/client";
 import type { AuthenticatedRouteContext, AuthenticatedRouteExtension } from "../../../phase-06/src/api/server.js";
 import { IdentityResolutionError } from "../identity/identity-resolver.js";
 import type { IdentityResolver } from "../identity/identity-resolver.js";
-import type { VerifiedExternalIdentity } from "../identity/external-identity.js";
+import { resolveAuthenticatedExternalIdentity, type VerifiedExternalIdentity } from "../identity/external-identity.js";
 import { hasOrganizationPermission } from "../organizations/permissions.js";
 import { RemediationExecutionPersistenceService, RemediationExecutionPersistenceError } from "../remediation/remediation-execution-persistence.js";
 import type { ReconciliationLease } from "../remediation/remediation-execution-persistence.js";
@@ -32,6 +32,7 @@ function sendKnownError(context: AuthenticatedRouteContext, error: unknown): boo
 
 export interface ReconciliationApiOptions {
   expectedIssuer: string;
+  acceptedIssuers?: ReadonlySet<string>;
 }
 
 /**
@@ -63,6 +64,8 @@ export class RemediationReconciliationApiRoutes implements AuthenticatedRouteExt
   ) {}
 
   async handle(context: AuthenticatedRouteContext): Promise<boolean> {
+    const recoverMatch = context.pathname.match(/^\/api\/v1\/remediation-executions\/([^/]+)\/reconciliation\/recover-expired$/);
+    if (recoverMatch && context.method === "POST") return this.handleRecoverExpired(context, recoverMatch[1]!);
     // GET /api/v1/remediation-executions/:executionId
     const inspectMatch = context.pathname.match(/^\/api\/v1\/remediation-executions\/([^/]+)$/);
     if (inspectMatch && context.method === "GET") {
@@ -82,6 +85,46 @@ export class RemediationReconciliationApiRoutes implements AuthenticatedRouteExt
     }
 
     return false;
+  }
+
+  private async handleRecoverExpired(context: AuthenticatedRouteContext, rawId: string): Promise<boolean> {
+    const executionId = decodePathId(rawId);
+    if (!executionId || !UUID_RE.test(executionId)) {
+      context.sendJson(404, { error: "Remediation execution not found." });
+      return true;
+    }
+    try {
+      const actor = await this.resolveIdentity(context);
+      const recovered = await this.prisma.$transaction(async (tx) => {
+        const rows = await tx.$queryRaw<Array<{ id: string; tenantId: string; projectId: string; workerId: string; leaseToken: string; retriesLeft: number }>>`
+          SELECT r.id, r.tenant_id AS "tenantId", r.project_id AS "projectId", r.worker_id AS "workerId",
+            r.lease_token::text AS "leaseToken", r.retries_left AS "retriesLeft"
+          FROM remediations r
+          JOIN remediation_executions e ON e.remediation_id = r.id AND e.tenant_id = r.tenant_id AND e.project_id = r.project_id
+            AND e.organization_id = r.organization_id
+          JOIN organizations o ON o.id = e.organization_id AND o.status = 'active'
+          JOIN organization_members m ON m.organization_id = e.organization_id AND m.user_id = ${actor.id}::uuid
+            AND m.status = 'active' AND m.role IN ('owner', 'admin')
+          JOIN identity_users u ON u.id = m.user_id AND u.status = 'active'
+          WHERE e.id = ${executionId}::uuid AND r.status = 'running' AND r.lease_token IS NOT NULL
+            AND r.worker_id IS NOT NULL AND r.lease_expires_at <= clock_timestamp()
+            AND e.lease_expires_at <= clock_timestamp()
+            AND EXISTS (SELECT 1 FROM remediation_execution_events ev WHERE ev.execution_id = e.id
+              AND ev.event_type IN ('request_intent', 'remote_result_verified'))
+          FOR UPDATE OF r
+        `;
+        if (!rows[0]) return false;
+        const outcome = await this.persistence.expireClaimWithinTransaction(tx, rows[0]);
+        if (outcome !== "manual_review") throw new RemediationExecutionPersistenceError("invalid_transition");
+        return true;
+      }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+      context.sendJson(recovered ? 200 : 409, recovered
+        ? { executionId, status: "manual_review_required" }
+        : { error: "Recovery unavailable: execution is not an authorized expired claim with remote history." });
+    } catch (error) {
+      if (!sendKnownError(context, error)) throw error;
+    }
+    return true;
   }
 
   private async handleInspect(context: AuthenticatedRouteContext, rawId: string): Promise<boolean> {
@@ -200,10 +243,11 @@ export class RemediationReconciliationApiRoutes implements AuthenticatedRouteExt
   }
 
   private resolveIdentity(context: AuthenticatedRouteContext) {
-    const identity: VerifiedExternalIdentity = {
-      issuer: this.options.expectedIssuer,
-      subject: context.identity.userId
-    };
+    const identity: VerifiedExternalIdentity = resolveAuthenticatedExternalIdentity(
+      context.identity,
+      this.options.expectedIssuer,
+      this.options.acceptedIssuers
+    );
     return this.identities.resolve(identity, false);
   }
 

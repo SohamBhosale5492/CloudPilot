@@ -129,15 +129,15 @@ async function runIntegrationSuite() {
           name: "it-order-service",
           repositoryUrl: "https://github.com/example/orders.git",
           expectedModel: {
-            service: "it-order-service",
-            version: "1.0.0",
+            schemaVersion: "cloudpilot.expected-observability.v1",
+            serviceId: "it-order-service",
             requirements: [
-              { id: "REQ-HEALTH-IT-01", signal: "health", type: "liveness", endpoint: "/health/live" },
-              { id: "REQ-LOG-IT-01", signal: "log", format: "json", destination: "stdout" },
-              { id: "REQ-TRACE-IT-01", signal: "trace", propagationFormat: "w3c" }
+              { id: "REQ-HEALTH-IT-01", signal: "health", kind: "http", endpoint: "/health/live", serviceName: "it-order-service" },
+              { id: "REQ-LOG-IT-01", signal: "log", fields: ["timestamp", "level", "service", "message"], serviceName: "it-order-service" },
+              { id: "REQ-TRACE-IT-01", signal: "trace", serviceName: "it-order-service" }
             ]
           },
-          targetConfig: { healthBaseUrl: "http://localhost:9999" }
+          targetConfig: { healthBaseUrl: "https://health.example.com" }
         })
       });
       assert.equal(res.status, 201);
@@ -202,6 +202,39 @@ async function runIntegrationSuite() {
         headers: { Authorization: `Bearer ${tokenAlphaViewer}` }
       });
       assert.equal(res.status, 403);
+    });
+
+    await test("IT: unconfigured projects (null or empty requirements) cannot start scans (returns 400)", async () => {
+      const createUnconfigured = await fetch(`${baseUrl}/api/v1/projects`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${tokenAlphaAdmin}` },
+        body: JSON.stringify({ name: `it-unconfigured-${runId}` })
+      });
+      assert.equal(createUnconfigured.status, 201);
+      const unconfigured = await createUnconfigured.json() as { project: { id: string } };
+
+      const scanResNull = await fetch(`${baseUrl}/api/v1/projects/${unconfigured.project.id}/scans`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${tokenAlphaOp}` }
+      });
+      assert.equal(scanResNull.status, 400);
+      const scanBodyNull = await scanResNull.json() as { error: string };
+      assert.match(scanBodyNull.error, /no configured expected observability requirements/i);
+
+      await prisma.project.update({
+        where: { id: unconfigured.project.id },
+        data: { expectedModel: { schemaVersion: "cloudpilot.expected-observability.v1", serviceId: "it-empty", requirements: [] } }
+      });
+
+      const scanResEmpty = await fetch(`${baseUrl}/api/v1/projects/${unconfigured.project.id}/scans`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${tokenAlphaOp}` }
+      });
+      assert.equal(scanResEmpty.status, 400);
+      const persistedScans = await prisma.scan.count({ where: { projectId: unconfigured.project.id } });
+      assert.equal(persistedScans, 0);
+
+      await prisma.project.delete({ where: { id: unconfigured.project.id } });
     });
 
     await test("IT: operator triggers async scan returning 202 Accepted", async () => {
@@ -426,12 +459,22 @@ async function runIntegrationSuite() {
       const allIds = [bodyPage1.items[0].id, bodyPage2.items[0].id, bodyPage3.items[0].id];
       assert.equal(new Set(allIds).size, 3, "All 3 items must be distinct across pages despite identical timestamps");
 
-      // Re-create alphaProjectId for remaining tests (audit/delete)
+      // Re-create alphaProjectId for remaining tests (audit/scan/delete) with its configured observability model
       const restored = await prisma.project.create({
         data: {
           id: alphaProjectId,
           tenantId: tenantAlpha.id,
-          name: "it-order-service"
+          name: "it-order-service",
+          expectedModel: {
+            schemaVersion: "cloudpilot.expected-observability.v1",
+            serviceId: "it-order-service",
+            requirements: [
+              { id: "REQ-HEALTH-IT-01", signal: "health", kind: "http", endpoint: "/health/live", serviceName: "it-order-service" },
+              { id: "REQ-LOG-IT-01", signal: "log", fields: ["timestamp", "level", "service", "message"], serviceName: "it-order-service" },
+              { id: "REQ-TRACE-IT-01", signal: "trace", serviceName: "it-order-service" }
+            ]
+          },
+          targetConfig: { healthBaseUrl: "https://health.example.com" }
         }
       });
     });
@@ -566,6 +609,18 @@ async function runIntegrationSuite() {
       assert.equal(res2.status, 400);
       const body2 = await res2.json() as { error: string };
       assert.match(body2.error, /SSRF/i);
+
+      const res3 = await fetch(`${baseUrl}/api/v1/projects`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${tokenAlphaAdmin}` },
+        body: JSON.stringify({
+          name: "ssrf-test-loopback",
+          targetConfig: { healthBaseUrl: "http://127.0.0.1:9090" }
+        })
+      });
+      assert.equal(res3.status, 400);
+      const body3 = await res3.json() as { error: string };
+      assert.match(body3.error, /prohibited|SSRF|loopback/i);
     });
 
     // ────── 12. Durable Job Coordination, Leases & Multi-Worker Concurrency ──────

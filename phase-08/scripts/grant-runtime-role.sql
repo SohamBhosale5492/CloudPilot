@@ -47,7 +47,7 @@ REVOKE ALL PRIVILEGES ON TABLE
   public.project_organization_adoptions, public.organization_github_installations,
   public.project_github_repositories, public.remediation_executions,
   public.remediation_execution_events, public.github_connect_intents,
-  public.github_webhook_deliveries
+  public.github_webhook_deliveries, public.oauth_auth_states, public.auth_sessions
 FROM cloudpilot_runtime;
 -- Prisma migration metadata is deployment-only, including on databases where
 -- an older/manual grant may already exist.
@@ -62,7 +62,7 @@ GRANT SELECT ON TABLE
   public.organization_members, public.project_organization_adoptions,
   public.organization_github_installations, public.project_github_repositories,
   public.remediation_executions, public.remediation_execution_events,
-  public.github_connect_intents
+  public.github_connect_intents, public.oauth_auth_states, public.auth_sessions
 TO cloudpilot_runtime;
 
 GRANT INSERT ON TABLE
@@ -71,17 +71,18 @@ GRANT INSERT ON TABLE
   public.organization_members, public.organization_audit_events,
   public.project_organization_adoptions, public.organization_github_installations,
   public.project_github_repositories, public.remediation_executions,
-  public.remediation_execution_events, public.github_connect_intents
+  public.remediation_execution_events, public.github_connect_intents,
+  public.oauth_auth_states, public.auth_sessions
 TO cloudpilot_runtime;
 
 -- Prisma organization-audit creates return only the generated event ID.
 GRANT SELECT (id) ON TABLE public.organization_audit_events TO cloudpilot_runtime;
 
--- Phase 06 supports explicit project deletion and removes partial scan findings
+-- Phase 06/08 supports explicit project and eligible historical scan deletion, and removes partial scan findings
 -- before retrying a scan. No other application table requires runtime DELETE.
-GRANT DELETE ON TABLE public.projects, public.findings TO cloudpilot_runtime;
+GRANT DELETE ON TABLE public.projects, public.scans, public.findings TO cloudpilot_runtime;
 
-GRANT UPDATE (name, organization_id, repository_url, expected_model, target_config, updated_at)
+GRANT UPDATE (name, organization_id, repository_url, expected_model, target_config, archived_at, updated_at)
   ON public.projects TO cloudpilot_runtime;
 GRANT UPDATE (status, started_at, completed_at, error, triggered_by_id, worker_id, lease_token,
   claimed_at, heartbeat_at, lease_expires_at, attempt_count, max_attempts, model_override)
@@ -91,14 +92,16 @@ GRANT UPDATE (requested_by_identity_user_id, repository_binding_id, github_repos
   approval_state, approved_by_identity_user_id, approved_at, rejected_by_identity_user_id,
   rejected_at, invalidated_by_identity_user_id, invalidated_at, status, branch_name, pr_number,
   pr_url, patch_summary, error_message, retries_left, worker_id, lease_token, claimed_at,
-  heartbeat_at, lease_expires_at, next_attempt_at, updated_at)
+  heartbeat_at, lease_expires_at, next_attempt_at, archived_at, updated_at)
   ON public.remediations TO cloudpilot_runtime;
-GRANT UPDATE (last_authenticated_at, updated_at) ON public.identity_users TO cloudpilot_runtime;
+GRANT UPDATE (last_authenticated_at, updated_at, display_name, personal_tenant_id) ON public.identity_users TO cloudpilot_runtime;
 GRANT UPDATE (last_authenticated_at) ON public.external_identities TO cloudpilot_runtime;
+GRANT UPDATE (consumed_at) ON public.oauth_auth_states TO cloudpilot_runtime;
+GRANT UPDATE (last_seen_at, revoked_at) ON public.auth_sessions TO cloudpilot_runtime;
 GRANT UPDATE (status, approved_by_identity_user_id, approved_at, rejected_at, revoked_at, updated_at)
   ON public.project_organization_adoptions TO cloudpilot_runtime;
-GRANT UPDATE (status, disconnected_at, updated_at) ON public.project_github_repositories TO cloudpilot_runtime;
-GRANT UPDATE (consumed_at) ON public.github_connect_intents TO cloudpilot_runtime;
+GRANT UPDATE (status, disconnected_at, selected_branch, default_branch, updated_at) ON public.project_github_repositories TO cloudpilot_runtime;
+GRANT UPDATE (consumed_at, status, requested_at) ON public.github_connect_intents TO cloudpilot_runtime;
 GRANT UPDATE (status, stage, attempt_number, version, lease_owner, lease_token_hash, lease_expires_at,
   commit_sha, branch_name, branch_verified_at, pull_request_number, pull_request_url,
   pull_request_verified_at, failure_stage, failure_code, retry_eligible_at, started_at,
@@ -115,21 +118,26 @@ REVOKE UPDATE ON TABLE public.findings, public.organizations, public.organizatio
   public.organization_github_installations, public.tenants, public.users,
   public.github_webhook_deliveries FROM cloudpilot_runtime;
 REVOKE DELETE, TRUNCATE ON TABLE
-  public.scans, public.audit_events, public.remediations,
+  public.audit_events, public.remediations,
   public.identity_users, public.external_identities, public.organizations,
   public.organization_members, public.organization_audit_events,
   public.project_organization_adoptions, public.organization_github_installations,
   public.project_github_repositories, public.remediation_executions,
   public.remediation_execution_events, public.github_connect_intents,
-  public.github_webhook_deliveries
+  public.github_webhook_deliveries, public.oauth_auth_states, public.auth_sessions
 FROM cloudpilot_runtime;
-REVOKE TRUNCATE ON TABLE public.projects, public.findings FROM cloudpilot_runtime;
+REVOKE TRUNCATE ON TABLE public.projects, public.scans, public.findings FROM cloudpilot_runtime;
 
+GRANT EXECUTE ON FUNCTION public.cloudpilot_provision_personal_tenant(text, text) TO cloudpilot_runtime;
 GRANT EXECUTE ON FUNCTION public.cloudpilot_lock_active_organization(uuid) TO cloudpilot_runtime;
 GRANT EXECUTE ON FUNCTION public.cloudpilot_lock_active_member(uuid, uuid) TO cloudpilot_runtime;
 GRANT EXECUTE ON FUNCTION public.cloudpilot_lock_active_actor_for_update(uuid, uuid) TO cloudpilot_runtime;
 GRANT EXECUTE ON FUNCTION public.cloudpilot_lock_scoped_finding(text, text, text, text) TO cloudpilot_runtime;
 GRANT EXECUTE ON FUNCTION public.cloudpilot_lock_active_binding_installation(text, uuid, text, uuid, uuid, bigint) TO cloudpilot_runtime;
+GRANT EXECUTE ON FUNCTION public.cloudpilot_github_record_webhook_delivery(uuid, text, text, text, bigint, bigint, text) TO cloudpilot_runtime;
+GRANT EXECUTE ON FUNCTION public.cloudpilot_github_finalize_webhook_delivery(text, text, text) TO cloudpilot_runtime;
+GRANT EXECUTE ON FUNCTION public.cloudpilot_github_sync_installation_status(bigint, text, text, text, jsonb) TO cloudpilot_runtime;
+GRANT EXECUTE ON FUNCTION public.cloudpilot_github_revoke_installation_repositories(bigint, bigint[], text, jsonb) TO cloudpilot_runtime;
 
 -- Apply future-object defaults only to objects created by the deployment role.
 ALTER DEFAULT PRIVILEGES FOR ROLE cloudpilot_migrator IN SCHEMA public
@@ -164,6 +172,7 @@ BEGIN
      has_table_privilege('cloudpilot_runtime', 'public.remediation_execution_events', 'DELETE') OR
      has_table_privilege('cloudpilot_runtime', 'public.remediation_execution_events', 'TRUNCATE') OR
      has_table_privilege('cloudpilot_runtime', 'public.projects', 'TRUNCATE') OR
+     has_table_privilege('cloudpilot_runtime', 'public.scans', 'TRUNCATE') OR
      has_table_privilege('cloudpilot_runtime', 'public.findings', 'TRUNCATE') OR
      has_table_privilege('cloudpilot_runtime', 'public.audit_events', 'UPDATE') OR
      has_table_privilege('cloudpilot_runtime', 'public.audit_events', 'DELETE') OR

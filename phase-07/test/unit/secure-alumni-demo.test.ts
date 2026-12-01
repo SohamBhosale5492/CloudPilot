@@ -86,17 +86,31 @@ for (const scenario of [
         }
         const query = url.searchParams.get("query") ?? "";
         metricQueries.push(query);
-        assert.match(query, /alumni_http_server_requests_total/);
-        assert.match(
-          query,
-          metricQueries.length === 1
-            ? /exported_job="secure-alumni-backend"/
-            : /service_name="secure-alumni-backend"/
-        );
-        assert.match(query, /route="\/api\/auth\/forgot-password"/);
-        assert.match(query, /method="POST"/);
-        assert.match(query, /increase\(.*\[60s\]\)/);
-        return Response.json({ status: "success", data: { resultType: "vector", result: scenario.result } });
+        if (metricQueries.length === 1) {
+          assert.match(query, /alumni_http_server_requests_total/);
+          assert.match(query, /exported_job="secure-alumni-backend"/);
+          assert.match(query, /route="\/api\/auth\/forgot-password"/);
+          assert.match(query, /method="POST"/);
+          assert.match(query, /increase\(.*\[60s\]\)/);
+          return Response.json({ status: "success", data: { resultType: "vector", result: scenario.result } });
+        }
+        if (metricQueries.length === 2) {
+          assert.match(query, /alumni_http_server_requests_total/);
+          assert.match(query, /service_name="secure-alumni-backend"/);
+          assert.match(query, /route="\/api\/auth\/forgot-password"/);
+          assert.match(query, /method="POST"/);
+          assert.match(query, /increase\(.*\[60s\]\)/);
+          return Response.json({ status: "success", data: { resultType: "vector", result: scenario.result } });
+        }
+
+        // Empty increase() diagnostics inspect raw series, sibling activity counters, target start time, and 7d history.
+        assert.equal(scenario.result.length, 0);
+        const isDiagnosticQuery =
+          /count_over_time\(alumni_http_server_requests_total\{[^}]*route="\/api\/auth\/forgot-password"[^}]*method="POST"/.test(query) ||
+          /count_over_time\((?:store_http_requests_total|http_requests_total)/.test(query) ||
+          /(?:store_process_start_time_seconds|process_start_time_seconds)/.test(query);
+        assert.equal(isDiagnosticQuery, true, `Unexpected Prometheus query: ${query}`);
+        return Response.json({ status: "success", data: { resultType: "vector", result: [] } });
       }
     });
     const findings = evaluateExpectedObservabilityModel(normalized.model!, [evidence], {
@@ -106,6 +120,27 @@ for (const scenario of [
     assert.equal(findings.find((item) => item.requirementId === "secure-alumni-forgot-password-count")?.outcome, scenario.expected);
   });
 }
+
+test("unavailable Prometheus response produces UNKNOWN rather than false GAP", async () => {
+  const evaluatedAt = new Date("2026-11-12T10:00:00.000Z");
+  const input = createSecureAlumniDemoInput("C:/work/secure-alumni", "http://127.0.0.1:8080/health", evaluatedAt);
+  const normalized = normalizeExpectedObservability(input.expectedObservability);
+  assert.equal(normalized.status, "valid");
+  const metricRequirement = normalized.model?.requirements.find((item) => item.id === "secure-alumni-forgot-password-count");
+  assert.ok(metricRequirement);
+
+  const evidence = await inspectExpectedObservabilityRequirement(metricRequirement, {
+    ...input.inspector,
+    evaluatedAt,
+    collectedAt: evaluatedAt,
+    fetchImpl: async () => new Response("upstream unavailable", { status: 503 })
+  });
+  const findings = evaluateExpectedObservabilityModel(normalized.model!, [evidence], {
+    ...input.gapEngine,
+    evaluatedAt
+  });
+  assert.equal(findings.find((item) => item.requirementId === "secure-alumni-forgot-password-count")?.outcome, "unknown");
+});
 
 test("Secure Alumni demo rejects non-loopback or credential-bearing health targets", () => {
   assert.throws(() => createSecureAlumniDemoInput("C:/work/secure-alumni", "https://example.com/health"), /must target loopback/);

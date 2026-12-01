@@ -54,12 +54,15 @@ model Scan {
   id             String    @id @default(uuid())
   tenantId       String    @map("tenant_id")
   projectId      String    @map("project_id")
+  recordOrigin   String?   @map("record_origin")
+  sourceScanId   String?   @map("source_scan_id") @db.Uuid
   status         String    // "pending" | "running" | "completed" | "failed"
   triggeredById  String?   @map("triggered_by_id")
   startedAt      DateTime? @map("started_at")
   completedAt    DateTime? @map("completed_at")
   error          String?
   workerId       String?   @map("worker_id")
+  leaseToken     String?   @map("lease_token") @db.Uuid
   claimedAt      DateTime? @map("claimed_at")
   heartbeatAt    DateTime? @map("heartbeat_at")
   leaseExpiresAt DateTime? @map("lease_expires_at")

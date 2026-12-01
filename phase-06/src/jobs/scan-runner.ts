@@ -6,7 +6,13 @@ import { FindingRepository, FindingInput } from "../db/finding-repo.js";
 import { ProjectRepository } from "../db/project-repo.js";
 import { AuditRepository } from "../db/audit-repo.js";
 import { sanitizeErrorDetails } from "../api/validation.js";
-import { validateAndSanitizeUrl } from "../../../phase-01/demo-service/src/inspectors.js";
+import {
+  createGuardedTelemetryFetch,
+  resolveTelemetryNetworkPolicyFromEnv,
+  validateTelemetryUrl,
+  type TelemetryDnsResolver,
+  type TelemetryNetworkPolicy
+} from "../../../phase-01/demo-service/src/telemetry-network-policy.js";
 import {
   evaluateExpectedObservabilityModel,
   GapEngineConfig,
@@ -49,6 +55,8 @@ export interface ScanRunnerOptions {
   heartbeatIntervalMs?: number;
   reaperIntervalMs?: number;
   fetchImpl?: typeof fetch;
+  telemetryNetworkPolicy?: TelemetryNetworkPolicy;
+  dnsResolver?: TelemetryDnsResolver;
   autoStart?: boolean;
 }
 
@@ -62,6 +70,8 @@ export class BoundedScanRunner {
   private readonly heartbeatIntervalMs: number;
   private readonly reaperIntervalMs: number;
   private readonly defaultFetchImpl?: typeof fetch;
+  private readonly telemetryNetworkPolicy: TelemetryNetworkPolicy;
+  private readonly dnsResolver?: TelemetryDnsResolver;
 
   private runningCount = 0;
   private isShuttingDown = false;
@@ -87,6 +97,8 @@ export class BoundedScanRunner {
     this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? 15000;
     this.reaperIntervalMs = options.reaperIntervalMs ?? 15000;
     this.defaultFetchImpl = options.fetchImpl;
+    this.telemetryNetworkPolicy = options.telemetryNetworkPolicy ?? resolveTelemetryNetworkPolicyFromEnv();
+    this.dnsResolver = options.dnsResolver;
 
     this.scanRepo = new ScanRepository(prisma);
     this.projectRepo = new ProjectRepository(prisma);
@@ -325,12 +337,15 @@ export class BoundedScanRunner {
         ...(sourceEvidenceActive && isRecord(sourceAnalysis?.metricConfigs) ? sourceAnalysis.metricConfigs : {}),
         ...(isRecord(targetConfig.metricConfigs) ? targetConfig.metricConfigs : {})
       };
-      const telemetryFetch = fetchImpl ?? this.defaultFetchImpl ?? fetch;
+      const telemetryFetch = fetchImpl ?? this.defaultFetchImpl ?? createGuardedTelemetryFetch(this.telemetryNetworkPolicy, {
+        dnsResolver: this.dnsResolver
+      });
       const inspectorConfig: InspectorConfiguration = {
         prometheusBaseUrl: typeof targetConfig.prometheusBaseUrl === "string" ? targetConfig.prometheusBaseUrl : undefined,
         healthBaseUrl: typeof targetConfig.healthBaseUrl === "string" ? targetConfig.healthBaseUrl : undefined,
         traceBackendUrl: typeof targetConfig.traceBackendUrl === "string" ? targetConfig.traceBackendUrl : undefined,
         logBackendUrl: typeof targetConfig.logBackendUrl === "string" ? targetConfig.logBackendUrl : undefined,
+        logServiceLabel: typeof targetConfig.logServiceLabel === "string" ? targetConfig.logServiceLabel : undefined,
         alertBackendUrl: typeof targetConfig.alertBackendUrl === "string" ? targetConfig.alertBackendUrl : undefined,
         // Evaluate Prometheus increase() over a 5m scan window rather than Phase 01's 60s library default.
         collectionWindowSeconds: 300,
@@ -339,7 +354,8 @@ export class BoundedScanRunner {
           ...init,
           signal: init?.signal ? AbortSignal.any([init.signal, abortController.signal]) : abortController.signal
         }),
-        allowPrivateIps: true
+        telemetryNetworkPolicy: this.telemetryNetworkPolicy,
+        dnsResolver: this.dnsResolver
       };
 
       // Gather evidence for requirements
@@ -347,6 +363,36 @@ export class BoundedScanRunner {
       for (const requirement of model.requirements) {
         assertOwnership();
         try {
+          if (requirement.signal === "log") {
+            const logResolution = resolveRequirementServiceName(model, effectiveMetricConfigs, requirement);
+            if (logResolution.status === "ambiguous") {
+              evidences.push({
+                signal: "log",
+                requirementId: requirement.id,
+                collectedAt: new Date().toISOString(),
+                available: false,
+                complete: false,
+                provenance: {
+                  target: safeTargetUrl(inspectorConfig.logBackendUrl, this.telemetryNetworkPolicy),
+                  adapter: "loki-query"
+                },
+                diagnostics: [
+                  {
+                    code: "TARGET_INVALID",
+                    severity: "warning",
+                    message: "Multiple services are configured for this project and the log requirement does not specify serviceName."
+                  }
+                ]
+              });
+              continue;
+            }
+            const logConfig = logResolution.status === "resolved"
+              ? { ...inspectorConfig, logServiceName: logResolution.service }
+              : inspectorConfig;
+            const ev = await inspectExpectedObservabilityRequirement(requirement, logConfig);
+            evidences.push(ev);
+            continue;
+          }
           const ev = await inspectExpectedObservabilityRequirement(requirement, inspectorConfig);
           evidences.push(ev);
         } catch (inspectErr) {
@@ -357,7 +403,7 @@ export class BoundedScanRunner {
             available: false,
             complete: false,
             provenance: {
-              target: safeTargetUrl(inspectorConfig.healthBaseUrl ?? inspectorConfig.prometheusBaseUrl),
+              target: safeTargetUrl(inspectorConfig.healthBaseUrl ?? inspectorConfig.prometheusBaseUrl, this.telemetryNetworkPolicy),
               adapter: "error-capture"
             },
             diagnostics: [
@@ -381,23 +427,83 @@ export class BoundedScanRunner {
 
       const findings = evaluateExpectedObservabilityModel(model, evidences, gapEngineConfig);
       const evidenceByRequirement = new Map(evidences.map((evidence) => [evidence.requirementId, evidence]));
+      const requirementById = new Map(model.requirements.map((requirement) => [requirement.id, requirement]));
 
-      const findingInputs: FindingInput[] = findings.map((f: GapFinding) => ({
+      const findingInputs: FindingInput[] = findings.map((f: GapFinding) => {
+        const matchedRequirement = requirementById.get(f.requirementId);
+        const alertEvidenceFields =
+          f.signal === "alert" && matchedRequirement?.signal === "alert"
+            ? {
+                ...(typeof matchedRequirement.condition === "string" && matchedRequirement.condition.trim().length > 0
+                  ? { expr: matchedRequirement.condition }
+                  : {}),
+                ...(typeof matchedRequirement.severity === "string"
+                  ? { severity: matchedRequirement.severity }
+                  : {})
+              }
+            : {};
+        const healthResolution =
+          f.signal === "health" && matchedRequirement?.signal === "health"
+            ? resolveRequirementServiceName(model, effectiveMetricConfigs, matchedRequirement)
+            : undefined;
+        const healthServiceName = healthResolution?.status === "resolved" ? healthResolution.service : undefined;
+        const healthAmbiguous = healthResolution?.status === "ambiguous";
+        const healthEvidenceFields =
+          f.signal === "health" && matchedRequirement?.signal === "health"
+            ? {
+                requirement: {
+                  id: matchedRequirement.id,
+                  signal: matchedRequirement.signal,
+                  kind: matchedRequirement.kind,
+                  endpoint: matchedRequirement.endpoint,
+                  ...(healthServiceName ? { service: healthServiceName } : {})
+                }
+              }
+            : {};
+        const logResolution =
+          f.signal === "log" && matchedRequirement?.signal === "log"
+            ? resolveRequirementServiceName(model, effectiveMetricConfigs, matchedRequirement)
+            : undefined;
+        const logServiceName = logResolution?.status === "resolved" ? logResolution.service : undefined;
+        const logAmbiguous = logResolution?.status === "ambiguous";
+        const logEvidenceFields =
+          f.signal === "log" && matchedRequirement?.signal === "log"
+            ? {
+                requirement: {
+                  id: matchedRequirement.id,
+                  signal: matchedRequirement.signal,
+                  fields: matchedRequirement.fields,
+                  ...(logServiceName ? { service: logServiceName } : {})
+                },
+                ...(typeof targetConfig.logServiceLabel === "string"
+                  ? { logServiceLabel: targetConfig.logServiceLabel }
+                  : {})
+              }
+            : {};
+        return {
         requirementId: f.requirementId,
         ruleId: f.rule.id,
         ruleVersion: f.rule.version,
         signal: f.signal,
-        outcome: f.outcome,
+        outcome: healthAmbiguous || logAmbiguous ? "unknown" : f.outcome,
         expected: f.expected,
         observed: f.observed,
-        reason: f.reason,
+        reason: healthAmbiguous
+          ? "Multiple services are configured for this project and the health requirement does not specify serviceName; target service is ambiguous."
+          : logAmbiguous
+            ? "Multiple services are configured for this project and the log requirement does not specify serviceName; target service is ambiguous."
+            : f.reason,
         evidenceJson: {
           provenance: f.evidenceProvenance,
           evidence: evidenceByRequirement.get(f.requirementId) ?? null,
           sourceEvidence: sourceEvidenceByRequirement[f.requirementId] ?? null,
-          sourceModelDigest: sourceEvidenceActive ? sourceAnalysis?.modelDigest : null
+          sourceModelDigest: sourceEvidenceActive ? sourceAnalysis?.modelDigest : null,
+          ...alertEvidenceFields,
+          ...healthEvidenceFields,
+          ...logEvidenceFields
         }
-      }));
+        };
+      });
 
       if (sourceEvidenceActive && Array.isArray(sourceAnalysis?.findings)) {
         for (const candidate of sourceAnalysis.findings) {
@@ -411,7 +517,13 @@ export class BoundedScanRunner {
             requirementId: `source:${candidate.id}`,
             ruleId: candidate.ruleId,
             ruleVersion: "1.0.0",
-            signal: candidate.ruleId.includes("HEALTH") ? "health" : candidate.ruleId.includes("TRACING") ? "trace" : "metric",
+            signal: candidate.ruleId.includes("HEALTH")
+              ? "health"
+              : candidate.ruleId.includes("TRACING")
+                ? "trace"
+                : candidate.ruleId.includes("LOG")
+                  ? "log"
+                  : "metric",
             outcome: candidate.status === "gap" ? "gap" : "unknown",
             expected: candidate.expected,
             observed: candidate.observed,
@@ -453,12 +565,51 @@ export class BoundedScanRunner {
   }
 }
 
-function safeTargetUrl(value: string | undefined): string {
+function safeTargetUrl(value: string | undefined, policy: TelemetryNetworkPolicy): string {
   if (!value) return "unknown";
-  const validated = validateAndSanitizeUrl(value, { allowPrivateIps: true });
+  const validated = validateTelemetryUrl(value, policy, { rejectCredentials: false });
   return validated.sanitizedUrl ?? "<invalid-target>";
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+type RequirementServiceResolution =
+  | { readonly status: "resolved"; readonly service: string }
+  | { readonly status: "ambiguous" }
+  | { readonly status: "missing" };
+
+function resolveRequirementServiceName(
+  model: ExpectedObservabilityModel,
+  metricConfigs: Record<string, unknown>,
+  requirement?: { readonly serviceName?: string }
+): RequirementServiceResolution {
+  if (typeof requirement?.serviceName === "string" && requirement.serviceName.trim().length > 0) {
+    return { status: "resolved", service: requirement.serviceName.trim() };
+  }
+
+  const knownServices = new Set<string>();
+  for (const cfg of Object.values(metricConfigs)) {
+    if (isRecord(cfg) && typeof cfg.serviceName === "string" && cfg.serviceName.trim().length > 0) {
+      knownServices.add(cfg.serviceName.trim());
+    }
+  }
+  for (const req of model.requirements) {
+    if ((req.signal === "trace" || req.signal === "health" || req.signal === "log") &&
+        typeof req.serviceName === "string" && req.serviceName.trim().length > 0) {
+      knownServices.add(req.serviceName.trim());
+    }
+  }
+
+  if (knownServices.size > 1) {
+    return { status: "ambiguous" };
+  }
+  if (knownServices.size === 1) {
+    return { status: "resolved", service: [...knownServices][0]! };
+  }
+  if (typeof model.serviceId === "string" && model.serviceId.trim().length > 0) {
+    return { status: "resolved", service: model.serviceId.trim() };
+  }
+  return { status: "missing" };
 }

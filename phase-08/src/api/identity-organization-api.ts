@@ -1,8 +1,10 @@
 import type { IdentityUser } from "@prisma/client";
 import { createHash } from "node:crypto";
 import type { AuthenticatedRouteContext, AuthenticatedRouteExtension } from "../../../phase-06/src/api/server.js";
-import { VerifiedExternalIdentity } from "../identity/external-identity.js";
+import { resolveAuthenticatedExternalIdentity, VerifiedExternalIdentity } from "../identity/external-identity.js";
 import { IdentityResolutionError, IdentityResolver } from "../identity/identity-resolver.js";
+import { computeCapabilitiesForRoles } from "./auth-routes.js";
+import type { OrganizationRole } from "../organizations/permissions.js";
 import {
   normalizeOrganizationName,
   OrganizationCursor,
@@ -19,6 +21,7 @@ export interface OrganizationApiService {
 
 export interface IdentityOrganizationApiOptions {
   expectedIssuer: string;
+  acceptedIssuers?: ReadonlySet<string>;
   allowFirstUseProvisioning: boolean;
   organizationCreationEnabled: boolean;
   perUserOrganizationLimit: number;
@@ -117,9 +120,11 @@ export class IdentityOrganizationApiRoutes implements AuthenticatedRouteExtensio
   }
 
   private principal(context: AuthenticatedRouteContext): VerifiedExternalIdentity {
-    // CloudPilotApiServer only calls extensions after JWT verification. userId is
-    // the verifier's mapped sub; expectedIssuer is the exact validated issuer.
-    return { issuer: this.options.expectedIssuer, subject: context.identity.userId };
+    return resolveAuthenticatedExternalIdentity(
+      context.identity,
+      this.options.expectedIssuer,
+      this.options.acceptedIssuers
+    );
   }
 
   private resolveUser(context: AuthenticatedRouteContext): Promise<IdentityUser> {
@@ -129,14 +134,22 @@ export class IdentityOrganizationApiRoutes implements AuthenticatedRouteExtensio
   private async getMe(context: AuthenticatedRouteContext): Promise<void> {
     try {
       const user = await this.resolveUser(context);
+      const page = await this.organizations.listForUser(user.id, 100);
+      const orgRoles = page.items
+        .map((item) => item.role)
+        .filter((r): r is OrganizationRole => r === "owner" || r === "admin" || r === "operator" || r === "viewer");
+      const capabilities = computeCapabilitiesForRoles(orgRoles);
       context.sendJson(200, {
+        authProvider: context.identity.authProvider ?? "entra",
         user: {
           id: user.id,
           displayName: user.displayName,
           email: user.emailVerifiedAt ? user.email : null,
           status: user.status,
           createdAt: user.createdAt
-        }
+        },
+        organizations: page.items,
+        capabilities
       });
     } catch (error) { sendError(context, error); }
   }

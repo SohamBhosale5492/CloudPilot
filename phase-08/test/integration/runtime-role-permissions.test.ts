@@ -13,7 +13,7 @@ const migrationUrlValue = process.env.CLOUDPILOT_MIGRATION_ROLE_TEST_DATABASE_UR
 const runtimeAcceptanceEnabled = process.env.CLOUDPILOT_RUN_RUNTIME_ROLE_ACCEPTANCE === "true";
 const EXPECTED_DB = "cloudpilot_runtime_role_test";
 const EXPECTED_HOST_PORT = "56440";
-const EXPECTED_MIGRATIONS = 18;
+const EXPECTED_MIGRATIONS = 23;
 
 function validatedTarget(value: string | undefined, role: "cloudpilot_runtime" | "cloudpilot_migrator"): URL {
   const variable = role === "cloudpilot_runtime" ? "CLOUDPILOT_RUNTIME_ROLE_TEST_DATABASE_URL" : "CLOUDPILOT_MIGRATION_ROLE_TEST_DATABASE_URL";
@@ -78,6 +78,8 @@ test("PostgreSQL runtime role is restricted while migration role remains isolate
       SELECT
         has_table_privilege(current_user, 'public.projects', 'INSERT') AS project_insert,
         has_table_privilege(current_user, 'public.projects', 'DELETE') AS project_delete,
+        has_table_privilege(current_user, 'public.scans', 'DELETE') AS scan_delete,
+        has_table_privilege(current_user, 'public.scans', 'TRUNCATE') AS scan_truncate,
         has_table_privilege(current_user, 'public.findings', 'DELETE') AS finding_delete,
         has_table_privilege(current_user, 'public.findings', 'UPDATE') AS finding_update,
         has_table_privilege(current_user, 'public.organizations', 'UPDATE') AS organization_update,
@@ -123,6 +125,8 @@ test("PostgreSQL runtime role is restricted while migration role remains isolate
     assert.equal(p.org_audit_other_columns_denied, true, "only the organization audit event ID column may be selected");
     for (const key of ["event_select", "event_insert", "audit_select", "audit_insert", "org_audit_insert", "org_audit_id_select"]) assert.equal(p[key], true, `${key} must be allowed`);
     assert.equal(p.project_delete, true, "authorized project deletion remains supported");
+    assert.equal(p.scan_delete, true, "authorized historical scan deletion is supported");
+    assert.equal(p.scan_truncate, false, "scan TRUNCATE must be denied");
     assert.equal(p.project_insert, true, "Phase 06 project creation remains supported");
     assert.equal(p.finding_delete, true, "scan retry can remove partial findings");
 
@@ -170,6 +174,41 @@ test("PostgreSQL runtime role is restricted while migration role remains isolate
       SELECT public.cloudpilot_lock_active_binding_installation('missing-tenant', ${randomUUID()}::uuid,
         'missing-project', ${randomUUID()}::uuid, ${randomUUID()}::uuid, 1::bigint) AS locked
     `)[0]?.locked, false);
+
+    const githubHelpers = await runtime.$queryRaw<Array<{
+      function_name: string; arguments: string; security_definer: boolean; owner_name: string;
+      configuration: string[] | null; executable: boolean; public_execute: boolean;
+    }>>`
+      SELECT p.proname AS function_name, p.prosecdef AS security_definer, owner.rolname AS owner_name,
+        pg_catalog.oidvectortypes(p.proargtypes) AS arguments,
+        p.proconfig AS configuration, has_function_privilege(current_user, p.oid, 'EXECUTE') AS executable,
+        EXISTS (SELECT 1 FROM pg_catalog.aclexplode(COALESCE(p.proacl,
+          pg_catalog.acldefault('f', p.proowner))) acl WHERE acl.grantee = 0 AND acl.privilege_type = 'EXECUTE') AS public_execute
+      FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+      JOIN pg_catalog.pg_roles owner ON owner.oid = p.proowner
+      WHERE n.nspname = 'public' AND p.proname LIKE 'cloudpilot_github_%'
+    `;
+    assert.equal(githubHelpers.length, 4);
+    const expectedGitHubHelperArguments: Record<string, string> = {
+      cloudpilot_github_record_webhook_delivery: "uuid, text, text, text, bigint, bigint, text",
+      cloudpilot_github_finalize_webhook_delivery: "text, text, text",
+      cloudpilot_github_sync_installation_status: "bigint, text, text, text, jsonb",
+      cloudpilot_github_revoke_installation_repositories: "bigint, bigint[], text, jsonb"
+    };
+    for (const helper of githubHelpers) {
+      assert.equal(helper.security_definer, true);
+      assert.equal(helper.owner_name, "cloudpilot_migrator");
+      assert.equal(helper.configuration?.includes("search_path=pg_catalog"), true);
+      assert.equal(helper.executable, true);
+      assert.equal(helper.public_execute, false);
+      assert.equal(helper.arguments, expectedGitHubHelperArguments[helper.function_name]);
+    }
+    assert.equal((await runtime.$queryRaw<Array<{ count: number }>>`
+      SELECT public.cloudpilot_github_sync_installation_status(999999999::bigint, 'suspended', 'GITHUB_INSTALLATION_SUSPENDED', 'github-sync', '{}'::jsonb) AS count
+    `)[0]?.count, 0);
+    assert.equal((await runtime.$queryRaw<Array<{ count: number }>>`
+      SELECT public.cloudpilot_github_revoke_installation_repositories(999999999::bigint, ARRAY[1]::bigint[], 'github-sync', '{}'::jsonb) AS count
+    `)[0]?.count, 0);
 
     // The migration target is already fully migrated, so this is a no-op deploy
     // under migration credentials. The runtime-credential attempt must fail.

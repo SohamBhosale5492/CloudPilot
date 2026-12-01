@@ -12,7 +12,9 @@ export const SNAPSHOT_TOTAL_LIMIT_BYTES = 512 * 1024;
 const ALLOWED_PATHS = new Set([
   "config/observability/metrics.yaml",
   "config/observability/health-checks.yaml",
-  "config/observability/alert-rules.yaml"
+  "config/observability/alert-rules.yaml",
+  "config/observability/logging.yaml",
+  "config/observability/tracing.yaml"
 ]);
 const SHA = /^[0-9a-f]{40}$/i;
 const DECIMAL_ID = /^[1-9]\d{0,18}$/;
@@ -97,8 +99,10 @@ export class GitHubTrustedRepositorySnapshotReader implements TrustedRepositoryS
 
   async readSnapshot(request: TrustedRepositorySnapshotRequest): Promise<TrustedRepositorySnapshot> {
     if (!exactRequest(request)) throw new RepositorySnapshotError("invalid_path");
+    if (request.requireAbsentBranch !== undefined && !/^cloudpilot\/remediation\/[a-f0-9]{40}$/.test(request.requireAbsentBranch))
+      throw new RepositorySnapshotError("invalid_path");
     const first = await this.authorize(request);
-    const token = await this.tokens.token(first.installationId, first.repositoryId);
+    const token = await this.tokens.token(first.installationId, first.repositoryId, !!request.requireAbsentBranch);
 
     const repository = await this.getJson(`/repositories/${first.repositoryId}`, token, first.installationId);
     const repo = asRecord(repository);
@@ -192,6 +196,23 @@ export class GitHubTrustedRepositorySnapshotReader implements TrustedRepositoryS
     );
     const finalCommit = asRecord(finalCommitValue);
     if (!finalCommit || githubSha(finalCommit.sha) !== commitSha) throw new RepositorySnapshotError("binding_changed");
+    if (request.requireAbsentBranch) {
+      const branch = request.requireAbsentBranch.split("/").map(safeUrlPart).join("/");
+      const matches = await this.getJson(
+        `/repos/${safeUrlPart(first.owner)}/${safeUrlPart(first.name)}/git/matching-refs/heads/${branch}`,
+        token, first.installationId
+      );
+      if (!Array.isArray(matches)) throw new RepositorySnapshotError("invalid_github_response");
+      // Reject prefix matches too. Only an empty, successful response clears the branch check.
+      if (matches.length !== 0) throw new RepositorySnapshotError("binding_changed");
+      const head = encodeURIComponent(`${first.owner}:${request.requireAbsentBranch}`);
+      const pulls = await this.getJson(
+        `/repos/${safeUrlPart(first.owner)}/${safeUrlPart(first.name)}/pulls?head=${head}&state=all&per_page=1`,
+        token, first.installationId
+      );
+      if (!Array.isArray(pulls)) throw new RepositorySnapshotError("invalid_github_response");
+      if (pulls.length !== 0) throw new RepositorySnapshotError("binding_changed");
+    }
     const finalAuthorization = await this.authorize(request);
     assertSameBinding(first, finalAuthorization);
     return Object.freeze({
@@ -231,11 +252,14 @@ export class GitHubTrustedRepositorySnapshotReader implements TrustedRepositoryS
         },
         select: {
           id: true, githubRepositoryId: true, installationRecordId: true, ownerLogin: true, repositoryName: true,
+          selectedBranch: true, defaultBranch: true,
           installation: { select: { id: true, githubInstallationId: true, organizationId: true, status: true } }
         }
       });
       if (!binding || binding.installation.status !== "active" || binding.installation.organizationId !== request.organizationId)
         throw new RepositorySnapshotError("not_found");
+      if (binding.selectedBranch && binding.defaultBranch && binding.selectedBranch !== binding.defaultBranch)
+        throw new RepositorySnapshotError("binding_changed");
       const result: BindingSnapshot = {
         repositoryId: binding.githubRepositoryId.toString(),
         installationRecordId: binding.installationRecordId,

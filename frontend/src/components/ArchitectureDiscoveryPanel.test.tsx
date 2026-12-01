@@ -2,7 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ArchitectureDiscoveryPanel } from "./ArchitectureDiscoveryPanel";
 
-const { api } = vi.hoisted(() => ({ api: { discoverProjectArchitecture: vi.fn(), saveProjectExpectedModel: vi.fn(), mergeProjectExpectedModel: vi.fn() } }));
+const { api } = vi.hoisted(() => ({ api: { discoverProjectArchitecture: vi.fn(), discoverProjectFromGitHub: vi.fn(), saveProjectExpectedModel: vi.fn(), mergeProjectExpectedModel: vi.fn(), saveProjectTargetConfig: vi.fn() } }));
 vi.mock("../api/ApiProvider", () => ({ useApi: () => api }));
 
 const found = {
@@ -25,8 +25,10 @@ describe("ArchitectureDiscoveryPanel", () => {
   afterEach(cleanup);
   beforeEach(() => {
     api.discoverProjectArchitecture.mockResolvedValue(found);
+    api.discoverProjectFromGitHub.mockReset();
     api.saveProjectExpectedModel.mockResolvedValue(undefined);
     api.mergeProjectExpectedModel.mockResolvedValue(undefined);
+    api.saveProjectTargetConfig.mockResolvedValue(undefined);
     vi.spyOn(window, "confirm").mockReturnValue(true);
   });
 
@@ -90,5 +92,76 @@ describe("ArchitectureDiscoveryPanel", () => {
     expect(await screen.findByText("unsupported", { exact: false })).toBeInTheDocument();
     expect(screen.getByText("No supported services were discovered.")).toBeInTheDocument();
     expect(api.saveProjectExpectedModel).not.toHaveBeenCalled();
+  });
+
+  it("discovers connected GitHub repo facts and recommendations and confirms without editing JSON", async () => {
+    api.discoverProjectFromGitHub.mockResolvedValue({
+      status: "success",
+      sourceDigest: "sha-1",
+      repository: { owner: "octo", name: "demo", defaultBranch: "main", commitSha: "1234567abcdef", githubRepositoryId: "99" },
+      architecture: found,
+      sourceAnalysis: {
+        status: "success", sourceDigest: "sha-1", serviceName: "api", routes: [],
+        expectedModel: { schemaVersion: "cloudpilot.expected-observability.v1", serviceId: "api", requirements: [] },
+        metricConfigs: {}, evidenceByRequirement: {}, findings: [], diagnostics: []
+      },
+      facts: [{ id: "f1", category: "log", summary: "Log emitter uses Loki stream label \"service\"", evidence: [{ path: "logger.ts", line: 4, claim: "stream label" }] }],
+      recommendations: [
+        {
+          id: "api-orders-metric",
+          signal: "metric",
+          serviceName: "api",
+          title: "api: store_orders_placed_total (POST /orders)",
+          rationale: "Detected configuration-gated metric",
+          confidence: "medium",
+          selectedByDefault: true,
+          requirement: { id: "api-orders-metric", signal: "metric", metricName: "store_orders_placed_total", dimensions: ["service"] },
+          metricConfig: { serviceName: "api", route: "/orders", method: "POST", minimumCount: 1, maxEvidenceAgeMs: 60_000 },
+          evidence: [{ path: "src/metrics.ts", line: 10, claim: "Counter declared" }],
+          humanInputsNeeded: ["Confirm minimum activity threshold"]
+        },
+        {
+          id: "api-alert-draft",
+          signal: "alert",
+          serviceName: "api",
+          title: "Alert draft: api_down (requires confirmation)",
+          rationale: "No alert YAML found",
+          confidence: "needs_input",
+          selectedByDefault: false,
+          requirement: { id: "api-alert-draft", signal: "alert", associatedSignal: "health", condition: "up == 0", severity: "warning" },
+          evidence: [],
+          humanInputsNeeded: ["Confirm condition"]
+        }
+      ],
+      suggestedTargetConfig: {
+        prometheusBaseUrl: "http://localhost:9090",
+        logServiceLabel: "service",
+        metricConfigs: { "api-orders-metric": { serviceName: "api", route: "/orders", method: "POST", minimumCount: 1, maxEvidenceAgeMs: 60_000 } }
+      },
+      humanInputs: [{ key: "telemetryTargetUrls", label: "Telemetry URLs", reason: "Verify URLs", requiredBeforeScan: true }],
+      diagnostics: []
+    });
+
+    const onSaved = vi.fn();
+    render(<ArchitectureDiscoveryPanel projectId="p1" existingExpectedModel={null} existingTargetConfig={{}} canUpdate onSaved={onSaved} />);
+    fireEvent.click(screen.getByRole("button", { name: "Discover from connected GitHub repository" }));
+
+    expect(await screen.findByText(/octo\/demo/)).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Discovered facts" })).toBeInTheDocument();
+    expect(screen.getByText(/api: store_orders_placed_total/)).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Inputs needing human confirmation" })).toBeInTheDocument();
+    expect(screen.queryByLabelText("Review and edit expected model JSON")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Confirm selected requirements" }));
+    await waitFor(() => expect(api.saveProjectExpectedModel).toHaveBeenCalledWith("p1", {
+      schemaVersion: "cloudpilot.expected-observability.v1",
+      serviceId: "api",
+      requirements: [{ id: "api-orders-metric", signal: "metric", metricName: "store_orders_placed_total", dimensions: ["service"] }]
+    }));
+    expect(api.saveProjectTargetConfig).toHaveBeenCalledWith("p1", expect.objectContaining({
+      prometheusBaseUrl: "http://localhost:9090",
+      logServiceLabel: "service"
+    }));
+    expect(onSaved).toHaveBeenCalledTimes(1);
   });
 });

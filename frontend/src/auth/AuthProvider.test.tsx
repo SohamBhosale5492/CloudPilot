@@ -40,7 +40,7 @@ const config = {
   apiScope: "api://api-1/access_as_user", apiBaseUrl: "/", redirectUri: "http://127.0.0.1:5173"
 };
 
-function AuthProbe({ callbacks, renders }: { callbacks: Array<() => Promise<string>>; renders: number[] }) {
+function AuthProbe({ callbacks, renders }: { callbacks: Array<() => Promise<string | null>>; renders: number[] }) {
   const auth = useAuth();
   callbacks.push(auth.getAccessToken);
   renders.push(1);
@@ -56,7 +56,7 @@ describe("AuthProvider token callback stability", () => {
   });
 
   it("keeps the callback stable and only updates role state when claims change", async () => {
-    const callbacks: Array<() => Promise<string>> = [];
+    const callbacks: Array<() => Promise<string | null>> = [];
     const renders: number[] = [];
     function Probe() {
       const auth = useAuth();

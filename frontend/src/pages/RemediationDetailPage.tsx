@@ -21,7 +21,7 @@ export function RemediationDetailPage() {
   return <>
     <PageHeading title="Remediation detail" description="Tenant-scoped status returned by the remediation API." />
     {!currentState && <Loading label="Loading remediation" />}
-    {currentState?.error instanceof ApiError && currentState.error.status === 404 && <div className="alert alert-warning" role="status">Remediation is not available to this tenant, or the optional remediation API is disabled. No record was returned.</div>}
+    {currentState?.error instanceof ApiError && currentState.error.status === 404 && <div className="alert alert-warning" role="status">Remediation is not available through the legacy remediation endpoint. <Link className="alert-link" to={`/proposals/${encodeURIComponent(remediationId)}`}>Open proposal review</Link> to inspect the active remediation proposal record.</div>}
     {currentState?.error != null && !(currentState.error instanceof ApiError && currentState.error.status === 404) && <ErrorState error={currentState.error} onRetry={reload} />}
     {currentState?.item && <div className="card-surface detail-card"><div className="detail-status"><StatusBadge status={currentState.item.status} /></div>
       <dl className="detail-grid"><dt>Remediation ID</dt><dd>{currentState.item.id}</dd><dt>Project ID</dt><dd><Link to={`/projects/${encodeURIComponent(currentState.item.projectId)}`}>{currentState.item.projectId}</Link></dd>

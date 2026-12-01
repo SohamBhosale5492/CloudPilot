@@ -28,6 +28,7 @@ export function GitHubRepositoryPanel({ projectId, currentUrl, canUpdate, onSave
   const [urlState, setUrlState] = useState(() => ({ projectId, currentUrl, value: normalizedReference(currentUrl) }));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const reference = displayReference(currentUrl);
   if (urlState.projectId !== projectId || urlState.currentUrl !== currentUrl) {
     setUrlState({ projectId, currentUrl, value: normalizedReference(currentUrl) });
@@ -40,7 +41,12 @@ export function GitHubRepositoryPanel({ projectId, currentUrl, canUpdate, onSave
     event.preventDefault();
     setBusy(true);
     setError(null);
-    try { await api.configureGitHubRepository(projectId, url); onSaved(); }
+    setNotice(null);
+    try {
+      await api.configureGitHubRepository(projectId, url);
+      setNotice("Repository reference saved.");
+      onSaved();
+    }
     catch (cause) { setError(getErrorMessage(cause)); }
     finally { setBusy(false); }
   }
@@ -48,7 +54,13 @@ export function GitHubRepositoryPanel({ projectId, currentUrl, canUpdate, onSave
   async function disconnect() {
     setBusy(true);
     setError(null);
-    try { await api.disconnectGitHubRepository(projectId); setUrlState({ projectId, currentUrl: null, value: "" }); onSaved(); }
+    setNotice(null);
+    try {
+      await api.disconnectGitHubRepository(projectId);
+      setUrlState({ projectId, currentUrl: null, value: "" });
+      setNotice("Repository reference disconnected.");
+      onSaved();
+    }
     catch (cause) { setError(getErrorMessage(cause)); }
     finally { setBusy(false); }
   }
@@ -59,9 +71,10 @@ export function GitHubRepositoryPanel({ projectId, currentUrl, canUpdate, onSave
         <p>{currentUrl ? "A repository reference is stored but cannot be safely displayed." : "No repository reference is configured."}</p>}
     </div></div>
     <div className="alert alert-info" role="note">
-      This saves repository metadata only. CloudPilot has not checked repository access or installed a GitHub App. No token is requested or stored here. The current remediation worker uses a server-wide GitHub credential rather than an organization-specific installation, so this reference is not an authorized GitHub connection.
+      This saves repository metadata only. CloudPilot does not verify repository access through this field. No token is requested or stored here. Automated repository discovery and remediation pull requests use the verified Organization GitHub binding above.
     </div>
     {error && <div className="alert alert-danger" role="alert">{error}</div>}
+    {notice && <div className="alert alert-success" role="status">{notice}</div>}
     {canUpdate ? <>
       <form onSubmit={(event) => void save(event)}>
         <label className="form-label" htmlFor="github-repository-url">HTTPS GitHub repository URL</label>

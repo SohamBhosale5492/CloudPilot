@@ -1,8 +1,22 @@
 import axios, { AxiosError, type AxiosAdapter, type AxiosInstance, type AxiosRequestConfig } from "axios";
 import type {
-  AuditEvent, ExpectedObservabilityModel, Finding, HealthResponse, Page, Project, ProjectTargetConfig, Remediation, RemediationProposal, Scan
+  AuditEvent,
+  ExpectedObservabilityModel,
+  Finding,
+  GitHubInstallationRepository,
+  GitHubInstallationSummary,
+  GitHubPendingApprovalRequest,
+  GitHubRepositoryBranch,
+  HealthResponse,
+  Page,
+  Project,
+  ProjectTargetConfig,
+  Remediation,
+  RemediationProposal,
+  Scan,
+  WorkerOperationalStatus
 } from "../types/api";
-import type { ArchitectureDiscoveryResult, SourceObservabilityAnalysis } from "../types/architecture";
+import type { ArchitectureDiscoveryResult, GitHubOnboardingDiscoveryResult, SourceObservabilityAnalysis } from "../types/architecture";
 
 export class ApiError extends Error {
   constructor(message: string, readonly status: number, readonly body?: unknown) {
@@ -11,11 +25,79 @@ export class ApiError extends Error {
   }
 }
 
-export function createApiClient(baseURL: string, getAccessToken: () => Promise<string>, adapter?: AxiosAdapter): AxiosInstance {
-  const client = axios.create({ baseURL, timeout: 15_000, ...(adapter ? { adapter } : {}) });
+function readBrowserCookie(name: string): string | null {
+  if (typeof document === "undefined" || !document.cookie) return null;
+  for (const part of document.cookie.split(";")) {
+    const eq = part.indexOf("=");
+    if (eq <= 0) continue;
+    if (part.slice(0, eq).trim() === name) {
+      const value = part.slice(eq + 1).trim();
+      try { return decodeURIComponent(value); }
+      catch { return value; }
+    }
+  }
+  return null;
+}
+
+export interface AuthProviderDiscoveryResponse {
+  providers: {
+    github: { enabled: boolean };
+    microsoft: {
+      enabled: boolean;
+      tenantId?: string;
+      clientId?: string;
+      apiClientId?: string;
+    };
+  };
+  provisioning: {
+    githubSelfServiceEnabled: boolean;
+  };
+}
+
+export interface AuthSessionResponse {
+  authenticated: boolean;
+  authProvider: "github" | "entra" | "jwt" | null;
+  user: {
+    id: string;
+    subject: string;
+    displayName: string | null;
+    email: string | null;
+    status: string;
+    createdAt: string;
+  } | null;
+  organizations: Array<{
+    id: string;
+    displayName: string;
+    status?: string;
+    role: string;
+    createdAt?: string;
+  }>;
+  capabilities: string[];
+}
+
+export function createApiClient(
+  baseURL: string,
+  getAccessToken: () => Promise<string | null>,
+  adapter?: AxiosAdapter
+): AxiosInstance {
+  const client = axios.create({
+    baseURL,
+    timeout: 15_000,
+    withCredentials: true,
+    ...(adapter ? { adapter } : {})
+  });
   client.interceptors.request.use(async (request) => {
     const token = await getAccessToken();
-    request.headers.set("Authorization", `Bearer ${token}`);
+    if (token) {
+      request.headers.set("Authorization", `Bearer ${token}`);
+    }
+    const method = (request.method ?? "GET").toUpperCase();
+    if (method !== "GET" && method !== "HEAD" && method !== "OPTIONS") {
+      const csrf = readBrowserCookie("cloudpilot_csrf");
+      if (csrf) {
+        request.headers.set("X-CloudPilot-CSRF", csrf);
+      }
+    }
     return request;
   });
   client.interceptors.response.use(
@@ -44,11 +126,28 @@ function readErrorMessage(data: unknown): string | null {
 
 export interface PageQuery {
   cursor?: string;
+  includeArchived?: boolean;
   signal?: AbortSignal;
 }
 
 export class CloudPilotApi {
   constructor(private readonly client: AxiosInstance) {}
+
+  async getAuthProviders(signal?: AbortSignal): Promise<AuthProviderDiscoveryResponse> {
+    return (await this.client.get<AuthProviderDiscoveryResponse>("/api/v1/auth/providers", { signal })).data;
+  }
+
+  async getAuthSession(signal?: AbortSignal): Promise<AuthSessionResponse> {
+    return (await this.client.get<AuthSessionResponse>("/api/v1/auth/session", { signal })).data;
+  }
+
+  async logout(): Promise<{ ok: boolean }> {
+    return (await this.client.post<{ ok: boolean }>("/api/v1/auth/logout", {})).data;
+  }
+
+  async getWorkerStatus(signal?: AbortSignal): Promise<WorkerOperationalStatus> {
+    return (await this.client.get<WorkerOperationalStatus>("/api/v1/worker/status", { signal })).data;
+  }
 
   async liveness(signal?: AbortSignal): Promise<HealthResponse> {
     return (await this.client.get<HealthResponse>("/health/liveness", { signal })).data;
@@ -56,19 +155,37 @@ export class CloudPilotApi {
   async readiness(signal?: AbortSignal): Promise<HealthResponse> {
     return (await this.client.get<HealthResponse>("/health/readiness", { signal })).data;
   }
-  async listProjects(query: PageQuery = {}): Promise<Page<Project>> {
-    return (await this.client.get<Page<Project>>("/api/v1/projects", { params: query.cursor ? { cursor: query.cursor } : {}, signal: query.signal })).data;
+  async listProjects(query: PageQuery & { organizationId?: string } = {}): Promise<Page<Project>> {
+    const params: Record<string, string> = {};
+    if (query.cursor) params.cursor = query.cursor;
+    if (query.includeArchived) params.includeArchived = "true";
+    if (query.organizationId) params.organizationId = query.organizationId;
+    return (await this.client.get<Page<Project>>("/api/v1/projects", { params, signal: query.signal })).data;
   }
   async createProject(input: {
+    organizationId: string;
     name: string;
     repositoryUrl?: string;
     expectedModel?: ExpectedObservabilityModel;
     targetConfig?: ProjectTargetConfig;
   }): Promise<Project> {
-    return (await this.client.post<{ project: Project }>("/api/v1/projects", input)).data.project;
+    const { organizationId, ...body } = input;
+    return (await this.client.post<{ project: Project }>(
+      `/api/v1/organizations/${encodeURIComponent(organizationId)}/projects`,
+      body
+    )).data.project;
   }
   async getProject(projectId: string, config?: AxiosRequestConfig): Promise<Project> {
     return (await this.client.get<{ project: Project }>(`/api/v1/projects/${encodeURIComponent(projectId)}`, config)).data.project;
+  }
+  async updateProject(projectId: string, input: { name?: string; repositoryUrl?: string | null }): Promise<Project> {
+    return (await this.client.patch<{ project: Project }>(`/api/v1/projects/${encodeURIComponent(projectId)}`, input)).data.project;
+  }
+  async archiveProject(projectId: string): Promise<{ project: Project; replayed: boolean }> {
+    return (await this.client.post<{ project: Project; replayed: boolean }>(`/api/v1/projects/${encodeURIComponent(projectId)}/archive`, {})).data;
+  }
+  async restoreProject(projectId: string): Promise<{ project: Project; replayed: boolean }> {
+    return (await this.client.post<{ project: Project; replayed: boolean }>(`/api/v1/projects/${encodeURIComponent(projectId)}/restore`, {})).data;
   }
   async deleteProject(projectId: string): Promise<void> {
     await this.client.delete(`/api/v1/projects/${encodeURIComponent(projectId)}`);
@@ -76,6 +193,11 @@ export class CloudPilotApi {
   async discoverProjectArchitecture(projectId: string, files: Array<{ path: string; content: string }>): Promise<ArchitectureDiscoveryResult> {
     return (await this.client.post<ArchitectureDiscoveryResult>(
       `/api/v1/projects/${encodeURIComponent(projectId)}/architecture-discovery`, { files }
+    )).data;
+  }
+  async discoverProjectFromGitHub(projectId: string): Promise<GitHubOnboardingDiscoveryResult> {
+    return (await this.client.post<GitHubOnboardingDiscoveryResult>(
+      `/api/v1/projects/${encodeURIComponent(projectId)}/github-onboarding/discover`, {}
     )).data;
   }
   async analyzeProjectSource(projectId: string, files: Array<{ path: string; content: string }>): Promise<SourceObservabilityAnalysis> {
@@ -103,15 +225,27 @@ export class CloudPilotApi {
   async disconnectGitHubRepository(projectId: string): Promise<{ projectId: string; configured: false; changed: boolean; repository: null }> {
     return (await this.client.delete(`/api/v1/projects/${encodeURIComponent(projectId)}/github-repository`)).data;
   }
-  async completeGitHubInstallation(input: { installationId: string; state: string; setupAction: "install" | "update" }): Promise<{
-    installationRecordId: string;
-    organizationId: string;
-    githubInstallationId: string;
-    accountLogin: string;
-    accountType: "User" | "Organization";
-    status: "connected";
-    alreadyConnected: boolean;
-  }> {
+  async completeGitHubInstallation(input: {
+    installationId?: string;
+    state: string;
+    setupAction: "install" | "update" | "request";
+    code?: string;
+  }): Promise<
+    | {
+        installationRecordId: string;
+        organizationId: string;
+        githubInstallationId: string;
+        accountLogin: string;
+        accountType: "User" | "Organization";
+        status: "connected";
+        alreadyConnected: boolean;
+      }
+    | {
+        organizationId: string;
+        status: "awaiting_github_approval";
+        requestedAt: string;
+      }
+  > {
     return (await this.client.post("/api/v1/github/installations/callback", input)).data;
   }
   async listScans(projectId: string, query: PageQuery = {}): Promise<Page<Scan>> {
@@ -126,6 +260,11 @@ export class CloudPilotApi {
     return (await this.client.get<{ scan: Scan }>(
       `/api/v1/projects/${encodeURIComponent(projectId)}/scans/${encodeURIComponent(scanId)}`, config
     )).data.scan;
+  }
+  async deleteScan(projectId: string, scanId: string): Promise<{ success: boolean; deletedScanId: string }> {
+    return (await this.client.delete<{ success: boolean; deletedScanId: string }>(
+      `/api/v1/projects/${encodeURIComponent(projectId)}/scans/${encodeURIComponent(scanId)}`
+    )).data;
   }
   async listFindings(projectId: string, scanId: string, query: PageQuery = {}): Promise<Page<Finding>> {
     return (await this.client.get<Page<Finding>>(
@@ -156,9 +295,12 @@ export class CloudPilotApi {
     return (await this.client.post(`/api/v1/remediations/${encodeURIComponent(remediationId)}/retrigger`)).data;
   }
   async listRemediationProposals(projectId: string, query: PageQuery = {}): Promise<Page<RemediationProposal>> {
+    const params: Record<string, string> = {};
+    if (query.cursor) params.cursor = query.cursor;
+    if (query.includeArchived) params.includeArchived = "true";
     return (await this.client.get<Page<RemediationProposal>>(
       `/api/v1/projects/${encodeURIComponent(projectId)}/remediation-proposals`,
-      { params: query.cursor ? { cursor: query.cursor } : {}, signal: query.signal }
+      { params, signal: query.signal }
     )).data;
   }
   async createRemediationProposal(projectId: string, findingId: string): Promise<{ proposal: RemediationProposal; replayed: boolean }> {
@@ -176,10 +318,36 @@ export class CloudPilotApi {
       `/api/v1/remediation-proposals/${encodeURIComponent(proposalId)}/prepare-artifact`, {}
     )).data;
   }
+  async recoverExpiredExecution(executionId: string): Promise<void> {
+    await this.client.post(`/api/v1/remediation-executions/${encodeURIComponent(executionId)}/reconciliation/recover-expired`, {});
+  }
+  async createReplacementRemediation(proposalId: string): Promise<{ proposal: RemediationProposal; replayed: boolean }> {
+    return (await this.client.post(`/api/v1/remediation-proposals/${encodeURIComponent(proposalId)}/replacement`, {})).data;
+  }
+  async reconcileExecutionAsFailed(executionId: string): Promise<void> {
+    const base = `/api/v1/remediation-executions/${encodeURIComponent(executionId)}/reconciliation`;
+    const claim = await this.client.post<{ lease: { leaseToken: string } }>(`${base}/claim`, {});
+    await this.client.post(`${base}/resolve`, { leaseToken: claim.data.lease.leaseToken, outcome: "failed", code: "ambiguous_remote_operation" });
+  }
   async decideRemediationProposal(proposalId: string, decision: "approve" | "reject"): Promise<{
     remediationId: string; approvalState: string; status: string;
   }> {
     return (await this.client.post(`/api/v1/remediation-proposals/${encodeURIComponent(proposalId)}/${decision}`)).data;
+  }
+  async cancelRemediationProposal(proposalId: string): Promise<{
+    remediationId: string; approvalState: string; status: string;
+  }> {
+    return (await this.client.post(`/api/v1/remediation-proposals/${encodeURIComponent(proposalId)}/cancel`, {})).data;
+  }
+  async archiveRemediationProposal(proposalId: string): Promise<{
+    remediationId: string; archivedAt: string | null; replayed: boolean;
+  }> {
+    return (await this.client.post(`/api/v1/remediation-proposals/${encodeURIComponent(proposalId)}/archive`, {})).data;
+  }
+  async restoreRemediationProposal(proposalId: string): Promise<{
+    remediationId: string; archivedAt: string | null; replayed: boolean;
+  }> {
+    return (await this.client.post(`/api/v1/remediation-proposals/${encodeURIComponent(proposalId)}/restore`, {})).data;
   }
   async listOrganizations(): Promise<{ items: Array<{ id: string; displayName: string; role: string }>; hasMore: boolean }> {
     return (await this.client.get("/api/v1/organizations")).data;
@@ -223,20 +391,107 @@ export class CloudPilotApi {
       `/api/v1/organizations/${encodeURIComponent(organizationId)}/github/installations/start`, {}
     )).data;
   }
-  async listOrganizationInstallations(organizationId: string): Promise<{ installations: Array<{ id: string; accountLogin: string; accountType: string; status: string }> }> {
+  async listOrganizationInstallations(organizationId: string): Promise<{
+    installations: GitHubInstallationSummary[];
+    pendingApprovalRequests?: GitHubPendingApprovalRequest[];
+  }> {
     return (await this.client.get(`/api/v1/organizations/${encodeURIComponent(organizationId)}/github/installations`)).data;
   }
-  async listInstallationRepositories(organizationId: string, installationRecordId: string, page = 1): Promise<{
-    repositories: Array<{ id: string; fullName: string; private: boolean; archived: boolean; disabled: boolean }>;
-    page: number; hasNextPage: boolean;
+  async listInstallationRepositories(
+    organizationId: string,
+    installationRecordId: string,
+    page = 1,
+    options: { q?: string; perPage?: number } = {}
+  ): Promise<{
+    repositories: GitHubInstallationRepository[];
+    page: number;
+    hasNextPage: boolean;
+    totalMatches?: number;
   }> {
-    return (await this.client.get(`/api/v1/organizations/${encodeURIComponent(organizationId)}/github/installations/${encodeURIComponent(installationRecordId)}/repositories`, { params: { page, perPage: 100 } })).data;
+    const params: Record<string, string | number> = {
+      page,
+      perPage: options.perPage ?? 100
+    };
+    if (options.q && options.q.trim()) params.q = options.q.trim();
+    return (await this.client.get(
+      `/api/v1/organizations/${encodeURIComponent(organizationId)}/github/installations/${encodeURIComponent(installationRecordId)}/repositories`,
+      { params }
+    )).data;
   }
-  async getOrganizationProjectBinding(organizationId: string, projectId: string): Promise<{ binding: null | { id: string; installationRecordId: string; repositoryId: string; owner: string; name: string; status: string } }> {
+  async listInstallationRepositoryBranches(
+    organizationId: string,
+    installationRecordId: string,
+    repositoryId: string,
+    page = 1
+  ): Promise<{
+    repositoryId: string;
+    fullName: string;
+    defaultBranch: string | null;
+    emptyRepository: boolean;
+    branches: GitHubRepositoryBranch[];
+    page: number;
+    hasNextPage: boolean;
+  }> {
+    return (await this.client.get(
+      `/api/v1/organizations/${encodeURIComponent(organizationId)}/github/installations/${encodeURIComponent(installationRecordId)}/repositories/${encodeURIComponent(repositoryId)}/branches`,
+      { params: { page, perPage: 100 } }
+    )).data;
+  }
+  async importGitHubRepository(input: {
+    organizationId: string;
+    installationRecordId: string;
+    repositoryId: string;
+    name: string;
+    branch?: string;
+  }): Promise<{
+    project: Project;
+    binding: {
+      id: string;
+      installationRecordId: string;
+      repositoryId: string;
+      owner: string;
+      name: string;
+      selectedBranch: string;
+      defaultBranch: string;
+      status: "active";
+    };
+  }> {
+    const { organizationId, installationRecordId, repositoryId, name, branch } = input;
+    return (await this.client.post(
+      `/api/v1/organizations/${encodeURIComponent(organizationId)}/github/imports`,
+      {
+        installationRecordId,
+        repositoryId,
+        name,
+        ...(branch ? { branch } : {})
+      }
+    )).data;
+  }
+  async getOrganizationProjectBinding(organizationId: string, projectId: string): Promise<{
+    binding: null | {
+      id: string;
+      installationRecordId: string;
+      repositoryId: string;
+      owner: string;
+      name: string;
+      selectedBranch?: string | null;
+      defaultBranch?: string | null;
+      status: string;
+    };
+  }> {
     return (await this.client.get(`/api/v1/organizations/${encodeURIComponent(organizationId)}/projects/${encodeURIComponent(projectId)}/github-repository`)).data;
   }
-  async bindOrganizationProjectRepository(organizationId: string, projectId: string, installationRecordId: string, repositoryId: string): Promise<unknown> {
-    return (await this.client.put(`/api/v1/organizations/${encodeURIComponent(organizationId)}/projects/${encodeURIComponent(projectId)}/github-repository`, { installationRecordId, repositoryId })).data;
+  async bindOrganizationProjectRepository(
+    organizationId: string,
+    projectId: string,
+    installationRecordId: string,
+    repositoryId: string,
+    branch?: string
+  ): Promise<unknown> {
+    return (await this.client.put(
+      `/api/v1/organizations/${encodeURIComponent(organizationId)}/projects/${encodeURIComponent(projectId)}/github-repository`,
+      branch ? { installationRecordId, repositoryId, branch } : { installationRecordId, repositoryId }
+    )).data;
   }
   async disconnectOrganizationProjectRepository(organizationId: string, projectId: string): Promise<unknown> {
     return (await this.client.delete(`/api/v1/organizations/${encodeURIComponent(organizationId)}/projects/${encodeURIComponent(projectId)}/github-repository`)).data;
