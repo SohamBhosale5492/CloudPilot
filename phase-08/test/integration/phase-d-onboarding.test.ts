@@ -327,6 +327,13 @@ test("Phase D self-service GitHub repository onboarding end-to-end workflow, bra
         { name: "feature/observability", protected: false, commit: { sha: "2".repeat(40) } }
       ]), { status: 200 });
     }
+    if (pathname === `/repos/alice-${suffix}/checkout-${suffix}/branches/main`) {
+      return new Response(JSON.stringify({
+        name: "main",
+        protected: true,
+        commit: { sha: "1".repeat(40) }
+      }), { status: 200 });
+    }
     if (pathname === `/repos/alice-${suffix}/checkout-${suffix}/branches/feature%2Fobservability`) {
       if (featureBranchSuspendedOnGitHub) return new Response("not found", { status: 404 });
       return new Response(JSON.stringify({
@@ -598,7 +605,7 @@ test("Phase D self-service GitHub repository onboarding end-to-end workflow, bra
   assert.equal(importRes.status, 201);
   const imported = await importRes.json() as {
     project: { id: string; expectedModel: unknown; targetConfig: unknown };
-    binding: { selectedBranch: string; defaultBranch: string };
+    binding: { id: string; selectedBranch: string; defaultBranch: string };
   };
   assert.equal(imported.project.expectedModel, null);
   assert.equal(imported.project.targetConfig, null);
@@ -669,6 +676,69 @@ test("Phase D self-service GitHub repository onboarding end-to-end workflow, bra
     body: JSON.stringify({ findingId: findingSeedId })
   });
   assert.equal(nonDefaultRemediation.status, 409);
+
+  // 9b. Live branch switching on active binding without disconnecting (preserves IDs, scans, findings & rejects unauthorized/invalid/missing branches)
+  const switchToMain = await fetch(`${apiBase}/api/v1/organizations/${alice.orgId}/projects/${imported.project.id}/github-repository`, {
+    method: "PATCH",
+    headers: authedHeaders(alice),
+    body: JSON.stringify({ branch: "main" })
+  });
+  assert.equal(switchToMain.status, 200);
+  const switchedMain = await switchToMain.json() as {
+    changed: boolean;
+    binding: { id: string; repositoryId: string; installationRecordId: string; selectedBranch: string; defaultBranch: string };
+  };
+  assert.equal(switchedMain.changed, true);
+  assert.equal(switchedMain.binding.id, imported.binding.id);
+  assert.equal(switchedMain.binding.repositoryId, String(privateRepoId));
+  assert.equal(switchedMain.binding.installationRecordId, alicePersonalConn.installationRecordId);
+  assert.equal(switchedMain.binding.selectedBranch, "main");
+
+  // Unchanged branch PATCH succeeds cleanly with changed=false
+  const unchangedSwitch = await fetch(`${apiBase}/api/v1/organizations/${alice.orgId}/projects/${imported.project.id}/github-repository`, {
+    method: "PATCH",
+    headers: authedHeaders(alice),
+    body: JSON.stringify({ branch: "main" })
+  });
+  assert.equal(unchangedSwitch.status, 200);
+  assert.equal((await unchangedSwitch.json() as { changed: boolean }).changed, false);
+
+  // Invalid branch format -> 400; missing branch on GitHub -> 409; cross-workspace Bob -> 404
+  const invalidBranchSwitch = await fetch(`${apiBase}/api/v1/organizations/${alice.orgId}/projects/${imported.project.id}/github-repository`, {
+    method: "PATCH",
+    headers: authedHeaders(alice),
+    body: JSON.stringify({ branch: "bad..branch" })
+  });
+  assert.equal(invalidBranchSwitch.status, 400);
+
+  const missingBranchSwitch = await fetch(`${apiBase}/api/v1/organizations/${alice.orgId}/projects/${imported.project.id}/github-repository`, {
+    method: "PATCH",
+    headers: authedHeaders(alice),
+    body: JSON.stringify({ branch: "nonexistent-branch" })
+  });
+  assert.equal(missingBranchSwitch.status, 409);
+
+  const bobSwitch = await fetch(`${apiBase}/api/v1/organizations/${alice.orgId}/projects/${imported.project.id}/github-repository`, {
+    method: "PATCH",
+    headers: authedHeaders(bob),
+    body: JSON.stringify({ branch: "main" })
+  });
+  assert.equal(bobSwitch.status, 404);
+
+  // Switch back to non-default feature/observability; scans/findings remain preserved and branch audit event is recorded
+  const switchBack = await fetch(`${apiBase}/api/v1/organizations/${alice.orgId}/projects/${imported.project.id}/github-repository`, {
+    method: "PATCH",
+    headers: authedHeaders(alice),
+    body: JSON.stringify({ branch: "feature/observability" })
+  });
+  assert.equal(switchBack.status, 200);
+  assert.equal((await switchBack.json() as { changed: boolean; binding: { selectedBranch: string } }).binding.selectedBranch, "feature/observability");
+  assert.equal(await prisma.scan.count({ where: { projectId: imported.project.id } }), 1);
+  assert.equal(await prisma.finding.count({ where: { projectId: imported.project.id } }), 1);
+  const branchAuditCount = await prisma.organizationAuditEvent.count({
+    where: { organizationId: alice.orgId, projectId: imported.project.id, action: "GITHUB_REPOSITORY_BRANCH_UPDATED" }
+  });
+  assert.equal(branchAuditCount, 2);
 
   // 10. Signed GitHub webhooks: suspend, duplicate delivery, unsuspend, repository removal, installation deletion
   async function postWebhook(deliveryId: string, event: string, payload: unknown) {

@@ -493,6 +493,28 @@ export class CloudPilotApi {
       branch ? { installationRecordId, repositoryId, branch } : { installationRecordId, repositoryId }
     )).data;
   }
+  async updateOrganizationProjectRepositoryBranch(
+    organizationId: string,
+    projectId: string,
+    branch: string
+  ): Promise<{
+    binding: {
+      id: string;
+      installationRecordId: string;
+      repositoryId: string;
+      owner: string;
+      name: string;
+      selectedBranch: string | null;
+      defaultBranch: string | null;
+      status: string;
+    };
+    changed: boolean;
+  }> {
+    return (await this.client.patch(
+      `/api/v1/organizations/${encodeURIComponent(organizationId)}/projects/${encodeURIComponent(projectId)}/github-repository`,
+      { branch }
+    )).data;
+  }
   async disconnectOrganizationProjectRepository(organizationId: string, projectId: string): Promise<unknown> {
     return (await this.client.delete(`/api/v1/organizations/${encodeURIComponent(organizationId)}/projects/${encodeURIComponent(projectId)}/github-repository`)).data;
   }

@@ -13,7 +13,7 @@ export class ProjectGitHubBindingApi implements AuthenticatedRouteExtension {
 
   async handle(c: AuthenticatedRouteContext): Promise<boolean> {
     const m = c.pathname.match(/^\/api\/v1\/organizations\/([^/]+)\/projects\/([^/]+)\/github-repository$/);
-    if (!m || !(c.method === "PUT" || c.method === "GET" || c.method === "DELETE")) return false;
+    if (!m || !(c.method === "PUT" || c.method === "PATCH" || c.method === "GET" || c.method === "DELETE")) return false;
     const org = decodeURIComponent(m[1]);
     const project = decodeURIComponent(m[2]);
     try {
@@ -45,6 +45,43 @@ export class ProjectGitHubBindingApi implements AuthenticatedRouteExtension {
       if (c.method === "DELETE") {
         const result = await this.service.disconnect(base);
         c.sendJson(200, result);
+        return true;
+      }
+      if (c.method === "PATCH") {
+        let body: unknown;
+        try {
+          body = await c.parseJsonBody();
+        } catch {
+          c.sendJson(400, { error: "Invalid JSON request body." });
+          return true;
+        }
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
+          c.sendJson(400, { error: "Request must contain only branch." });
+          return true;
+        }
+        const record = body as Record<string, unknown>;
+        const keys = Object.keys(record);
+        if (keys.length !== 1 || keys[0] !== "branch" || typeof record.branch !== "string") {
+          c.sendJson(400, { error: "Request must contain only branch." });
+          return true;
+        }
+        const result = await this.service.updateBranch({ ...base, branch: record.branch });
+        const row = result.binding as typeof result.binding & { selectedBranch?: string | null; defaultBranch?: string | null };
+        c.sendJson(200, {
+          binding: {
+            id: row.id,
+            installationRecordId: row.installationRecordId,
+            repositoryId: String(row.githubRepositoryId),
+            owner: row.ownerLogin,
+            name: row.repositoryName,
+            selectedBranch: row.selectedBranch ?? null,
+            defaultBranch: row.defaultBranch ?? null,
+            status: row.status,
+            createdAt: row.createdAt.toISOString(),
+            updatedAt: row.updatedAt.toISOString()
+          },
+          changed: result.changed
+        });
         return true;
       }
       let body: unknown;
@@ -93,11 +130,11 @@ export class ProjectGitHubBindingApi implements AuthenticatedRouteExtension {
       if (e instanceof ProjectGitHubBindingError) {
         const status =
           e.code === "invalid" ? 400
-            : (e.code === "conflict" || e.code === "archived" || e.code === "active_execution" || e.code === "empty_repository") ? 409
+            : (e.code === "conflict" || e.code === "archived" || e.code === "active_execution" || e.code === "empty_repository" || e.code === "branch_not_found") ? 409
               : e.code === "unavailable" ? 503 : 404;
         c.sendJson(status, {
           error:
-            e.code === "active_execution" ? "Cannot disconnect GitHub repository while a remediation execution is active or awaiting reconciliation."
+            e.code === "active_execution" ? "Cannot modify or disconnect GitHub repository while a remediation execution is active or awaiting reconciliation."
               : e.code === "archived" ? "Project is archived. Restore it before modifying the GitHub repository binding."
                 : e.code === "conflict" ? "Project or repository already has an active binding."
                   : e.code === "empty_repository" ? "Repository has no commits or branches yet."

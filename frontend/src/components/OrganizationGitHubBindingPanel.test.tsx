@@ -7,7 +7,9 @@ import { storeGitHubInstallationReturn } from "../github/installation-flow";
 const { api, redirect } = vi.hoisted(() => ({ api: {
   listOrganizations: vi.fn(), createOrganization: vi.fn(), requestProjectAdoption: vi.fn(), decideProjectAdoption: vi.fn(),
   startGitHubInstallation: vi.fn(), listOrganizationInstallations: vi.fn(), listInstallationRepositories: vi.fn(),
-  getOrganizationProjectBinding: vi.fn(), bindOrganizationProjectRepository: vi.fn(), disconnectOrganizationProjectRepository: vi.fn()
+  listInstallationRepositoryBranches: vi.fn(),
+  getOrganizationProjectBinding: vi.fn(), bindOrganizationProjectRepository: vi.fn(),
+  updateOrganizationProjectRepositoryBranch: vi.fn(), disconnectOrganizationProjectRepository: vi.fn()
 }, redirect: vi.fn() }));
 vi.mock("../api/ApiProvider", () => ({ useApi: () => api }));
 vi.mock("../github/installation-flow", async (importOriginal) => ({
@@ -40,8 +42,18 @@ describe("OrganizationGitHubBindingPanel", () => {
     });
     api.listOrganizationInstallations.mockReset().mockResolvedValue({ installations: [{ id: "install-record", accountLogin: "acme", accountType: "Organization", status: "active" }] });
     api.listInstallationRepositories.mockReset().mockResolvedValue({ repositories: [{ id: "9007199254740999", fullName: "acme/service", private: true, archived: false, disabled: false }], page: 1, hasNextPage: false });
+    api.listInstallationRepositoryBranches.mockReset().mockResolvedValue({
+      branches: [],
+      defaultBranch: null,
+      page: 1,
+      hasNextPage: false
+    });
     api.getOrganizationProjectBinding.mockReset().mockResolvedValue({ binding: null });
     api.bindOrganizationProjectRepository.mockReset().mockResolvedValue({ binding: { repositoryId: "9007199254740999" } });
+    api.updateOrganizationProjectRepositoryBranch.mockReset().mockResolvedValue({
+      binding: { id: "binding-1", installationRecordId: "install-record", repositoryId: "9007199254740999", owner: "acme", name: "service", selectedBranch: "test/phase-d-branch", defaultBranch: "main", status: "active" },
+      changed: true
+    });
   });
 
   it("binds the selected exact repository ID through the organization API", async () => {
@@ -49,6 +61,7 @@ describe("OrganizationGitHubBindingPanel", () => {
     fireEvent.change(await screen.findByLabelText("Organization"), { target: { value: "org-1" } });
     fireEvent.change(await screen.findByLabelText("GitHub installation"), { target: { value: "install-record" } });
     fireEvent.change(await screen.findByLabelText("Repository"), { target: { value: "9007199254740999" } });
+    await waitFor(() => expect(screen.getByRole("button", { name: "Verify and bind repository" })).toBeEnabled());
     fireEvent.click(screen.getByRole("button", { name: "Verify and bind repository" }));
     await waitFor(() => expect(api.bindOrganizationProjectRepository).toHaveBeenCalledWith("org-1", "project-1", "install-record", "9007199254740999"));
   });
@@ -240,5 +253,42 @@ describe("OrganizationGitHubBindingPanel", () => {
     fireEvent.click(screen.getByRole("button", { name: "Disconnect" }));
     await waitFor(() => expect(api.disconnectOrganizationProjectRepository).toHaveBeenCalledTimes(2));
     expect(await screen.findByText("The organization-scoped repository binding was disconnected.")).toBeInTheDocument();
+  });
+
+  it("allows switching the branch of an active repository binding without disconnecting", async () => {
+    api.listInstallationRepositoryBranches.mockResolvedValue({
+      branches: [
+        { name: "main", isDefault: true, protected: true },
+        { name: "test/phase-d-branch", isDefault: false, protected: false }
+      ],
+      defaultBranch: "main",
+      page: 1,
+      hasNextPage: false
+    });
+    api.getOrganizationProjectBinding.mockReset()
+      .mockResolvedValueOnce({
+        binding: { id: "binding-1", installationRecordId: "install-record", repositoryId: "9007199254740999", owner: "Bhosalesoham675", name: "cloudpilot-onboarding-test", selectedBranch: "main", defaultBranch: "main", status: "active" }
+      })
+      .mockResolvedValueOnce({
+        binding: { id: "binding-1", installationRecordId: "install-record", repositoryId: "9007199254740999", owner: "Bhosalesoham675", name: "cloudpilot-onboarding-test", selectedBranch: "test/phase-d-branch", defaultBranch: "main", status: "active" }
+      });
+
+    render(<OrganizationGitHubBindingPanel projectId="project-1" />);
+    fireEvent.change(await screen.findByLabelText("Organization"), { target: { value: "org-1" } });
+
+    const branchSelect = await screen.findByLabelText("Change branch");
+    await screen.findByRole("option", { name: "test/phase-d-branch" });
+    expect(screen.queryByRole("button", { name: "Verify and bind repository" })).not.toBeInTheDocument();
+    const updateBtn = screen.getByRole("button", { name: "Update branch" });
+    expect(updateBtn).toBeDisabled();
+
+    fireEvent.change(branchSelect, { target: { value: "test/phase-d-branch" } });
+    await waitFor(() => expect(updateBtn).toBeEnabled());
+    fireEvent.click(updateBtn);
+
+    await waitFor(() => expect(api.updateOrganizationProjectRepositoryBranch).toHaveBeenCalledWith("org-1", "project-1", "test/phase-d-branch"));
+    expect(await screen.findByText("Connected branch updated to “test/phase-d-branch”.")).toBeInTheDocument();
+    expect(screen.getByText(/default: main/i)).toBeInTheDocument();
+    expect(api.disconnectOrganizationProjectRepository).not.toHaveBeenCalled();
   });
 });

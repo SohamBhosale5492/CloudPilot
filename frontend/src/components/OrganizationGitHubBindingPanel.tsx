@@ -12,7 +12,15 @@ function isNotFoundError(cause: unknown): boolean {
   return Boolean(cause && typeof cause === "object" && "status" in cause && (cause as { status?: unknown }).status === 404);
 }
 
-export function OrganizationGitHubBindingPanel({ projectId, readOnly = false }: { projectId: string; readOnly?: boolean }) {
+export function OrganizationGitHubBindingPanel({
+  projectId,
+  readOnly = false,
+  onBindingChanged
+}: {
+  projectId: string;
+  readOnly?: boolean;
+  onBindingChanged?: () => void;
+}) {
   const api = useApi();
   const [organizations, setOrganizations] = useState<Organization[]>([]);
   const [organizationsLoading, setOrganizationsLoading] = useState(true);
@@ -27,6 +35,11 @@ export function OrganizationGitHubBindingPanel({ projectId, readOnly = false }: 
   const [branches, setBranches] = useState<Array<{ name: string; isDefault: boolean; protected: boolean }>>([]);
   const [selectedBranch, setSelectedBranch] = useState("");
   const [branchesLoading, setBranchesLoading] = useState(false);
+  const [activeBranches, setActiveBranches] = useState<Array<{ name: string; isDefault: boolean; protected: boolean }>>([]);
+  const [activeBranch, setActiveBranch] = useState("");
+  const [activeBranchesLoading, setActiveBranchesLoading] = useState(false);
+  const [activeBranchesError, setActiveBranchesError] = useState<string | null>(null);
+  const [updatingBranch, setUpdatingBranch] = useState(false);
   const [repositoryPage, setRepositoryPage] = useState(1);
   const [hasNextPage, setHasNextPage] = useState(false);
   const [binding, setBinding] = useState<{
@@ -141,6 +154,42 @@ export function OrganizationGitHubBindingPanel({ projectId, readOnly = false }: 
     return () => { active = false; };
   }, [api, organizationId, installationId, repositoryId]);
 
+  useEffect(() => {
+    if (!organizationId || !binding || !canManage || typeof api.listInstallationRepositoryBranches !== "function") {
+      setActiveBranches([]);
+      setActiveBranch(binding?.selectedBranch ?? "");
+      setActiveBranchesError(null);
+      return;
+    }
+    let active = true;
+    setActiveBranchesLoading(true);
+    setActiveBranchesError(null);
+    setActiveBranch(binding.selectedBranch ?? binding.defaultBranch ?? "");
+    void api.listInstallationRepositoryBranches(organizationId, binding.installationRecordId, binding.repositoryId)
+      .then((res) => {
+        if (!active) return;
+        const list = Array.isArray(res?.branches) ? res.branches : [];
+        setActiveBranches(list);
+        const currentBranch = binding.selectedBranch;
+        if (currentBranch && list.some((b) => b.name === currentBranch)) {
+          setActiveBranch(currentBranch);
+        } else {
+          const def = list.find((b) => b.isDefault) ?? list.find((b) => b.name === res?.defaultBranch) ?? list[0];
+          setActiveBranch(currentBranch ?? def?.name ?? "");
+        }
+      })
+      .catch((cause: unknown) => {
+        if (active) {
+          setActiveBranches([]);
+          setActiveBranchesError(getErrorMessage(cause));
+        }
+      })
+      .finally(() => {
+        if (active) setActiveBranchesLoading(false);
+      });
+    return () => { active = false; };
+  }, [api, organizationId, binding?.id, binding?.installationRecordId, binding?.repositoryId, binding?.selectedBranch, canManage]);
+
   async function createOrganization(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const displayName = organizationName.normalize("NFC").trim();
@@ -225,8 +274,26 @@ export function OrganizationGitHubBindingPanel({ projectId, readOnly = false }: 
       }
       const current = await api.getOrganizationProjectBinding(organizationId, projectId);
       setBinding(current.binding); setNotice("The organization-scoped repository binding is active and verified.");
+      onBindingChanged?.();
     } catch (cause) { setError(getErrorMessage(cause)); }
     finally { setBusy(false); }
+  }
+
+  async function updateActiveBranch() {
+    if (!organizationId || !binding || !activeBranch || !canManage) return;
+    setUpdatingBranch(true); setError(null); setNotice(null);
+    try {
+      const result = await api.updateOrganizationProjectRepositoryBranch(organizationId, projectId, activeBranch);
+      const current = await api.getOrganizationProjectBinding(organizationId, projectId);
+      setBinding(current.binding);
+      onBindingChanged?.();
+      setNotice(
+        result.changed
+          ? `Connected branch updated to “${current.binding?.selectedBranch ?? activeBranch}”.`
+          : `Repository binding is already on branch “${current.binding?.selectedBranch ?? activeBranch}”.`
+      );
+    } catch (cause) { setError(getErrorMessage(cause)); }
+    finally { setUpdatingBranch(false); }
   }
 
   async function connectGitHubApp() {
@@ -246,6 +313,7 @@ export function OrganizationGitHubBindingPanel({ projectId, readOnly = false }: 
     try {
       await api.disconnectOrganizationProjectRepository(organizationId, projectId);
       setBinding(null); setNotice("The organization-scoped repository binding was disconnected.");
+      onBindingChanged?.();
     } catch (cause) { setError(getErrorMessage(cause)); }
     finally { setBusy(false); }
   }
@@ -273,13 +341,57 @@ export function OrganizationGitHubBindingPanel({ projectId, readOnly = false }: 
         {creatingOrganization ? "Creating organization…" : "Create organization"}
       </button>
     </form>}
-    {binding && <div className="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-3">
-      <p className="mb-0" role="status">
-        Current binding: <strong>{binding.owner}/{binding.name}</strong>
-        {binding.selectedBranch ? <> @ <code>{binding.selectedBranch}</code></> : null}
-        {" "}· {binding.status} · repository ID {binding.repositoryId}
-      </p>
-      {canManage && <button type="button" className="btn btn-sm btn-outline-danger" disabled={busy} onClick={() => void disconnect()}>{busy ? "Disconnecting…" : "Disconnect"}</button>}
+    {binding && <div className="mb-3">
+      <div className="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-2">
+        <p className="mb-0" role="status">
+          Current binding: <strong>{binding.owner}/{binding.name}</strong>
+          {binding.selectedBranch ? <> @ <code>{binding.selectedBranch}</code></> : null}
+          {binding.defaultBranch && binding.selectedBranch && binding.selectedBranch !== binding.defaultBranch
+            ? <> <span className="text-muted">(default: {binding.defaultBranch})</span></>
+            : null}
+          {" "}· {binding.status} · repository ID {binding.repositoryId}
+        </p>
+        {canManage && <button type="button" className="btn btn-sm btn-outline-danger" disabled={busy || updatingBranch} onClick={() => void disconnect()}>{busy ? "Disconnecting…" : "Disconnect"}</button>}
+      </div>
+      {binding.selectedBranch && binding.defaultBranch && binding.selectedBranch !== binding.defaultBranch && (
+        <p className="text-muted small mb-2">
+          Discovery analyzes <code>{binding.selectedBranch}</code>. Automated PR remediation remains restricted to default branch <code>{binding.defaultBranch}</code>.
+        </p>
+      )}
+      {canManage && (
+        <div className="border rounded p-2 mb-2">
+          <label className="form-label mb-1" htmlFor="active-binding-branch">Change branch</label>
+          {activeBranchesError && <p className="text-danger small mb-1" role="alert">{activeBranchesError}</p>}
+          <div className="d-flex flex-wrap align-items-center gap-2">
+            <select
+              id="active-binding-branch"
+              className="form-select"
+              style={{ maxWidth: "22rem" }}
+              value={activeBranch}
+              disabled={busy || updatingBranch || activeBranchesLoading}
+              onChange={(event) => setActiveBranch(event.target.value)}
+            >
+              {activeBranches.length > 0 ? activeBranches.map((branch) => (
+                <option key={branch.name} value={branch.name}>
+                  {branch.name}{branch.isDefault ? " (default)" : ""}{branch.protected ? " [protected]" : ""}
+                </option>
+              )) : (
+                <option value={activeBranch || binding.selectedBranch || ""}>
+                  {activeBranchesLoading ? "Loading branches…" : (activeBranch || binding.selectedBranch || "No branches available")}
+                </option>
+              )}
+            </select>
+            <button
+              type="button"
+              className="btn btn-outline-primary"
+              disabled={busy || updatingBranch || activeBranchesLoading || !activeBranch || activeBranch === (binding.selectedBranch ?? "")}
+              onClick={() => void updateActiveBranch()}
+            >
+              {updatingBranch ? "Updating branch…" : "Update branch"}
+            </button>
+          </div>
+        </div>
+      )}
     </div>}
     {organizationId && !busy && needsAdoption && canManage && <div className="mb-3">
       <p className="text-muted mb-2">
@@ -314,7 +426,7 @@ export function OrganizationGitHubBindingPanel({ projectId, readOnly = false }: 
       disabled={connectingGitHub} onClick={() => void connectGitHubApp()}>
       {connectingGitHub ? "Starting GitHub connection…" : "Connect GitHub App"}
     </button>}
-    {canManage && activeInstallations.length > 0 && <>
+    {canManage && !binding && activeInstallations.length > 0 && <>
       <label className="form-label" htmlFor="binding-installation">GitHub installation</label>
       <select id="binding-installation" className="form-select mb-3" value={installationId} onChange={(event) => {
         setInstallationId(event.target.value); setRepositories([]); setRepositoryId(""); setBranches([]); setSelectedBranch(""); setRepositoryPage(1); setHasNextPage(false); setError(null);

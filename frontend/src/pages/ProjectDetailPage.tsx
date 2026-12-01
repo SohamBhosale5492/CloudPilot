@@ -58,6 +58,7 @@ export function ProjectDetailPage() {
   const [lifecycleBusy, setLifecycleBusy] = useState<"archive" | "restore" | "delete" | null>(null);
   const [lifecycleError, setLifecycleError] = useState<string | null>(null);
   const [lifecycleNotice, setLifecycleNotice] = useState<string | null>(null);
+  const [bindingRevision, setBindingRevision] = useState(0);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -314,10 +315,10 @@ export function ProjectDetailPage() {
       </section>
     )}
 
-    <OrganizationGitHubBindingPanel projectId={projectId} readOnly={isArchived} />
+    <OrganizationGitHubBindingPanel projectId={projectId} readOnly={isArchived} onBindingChanged={() => setBindingRevision((rev) => rev + 1)} />
     <GitHubRepositoryPanel projectId={projectId} currentUrl={project.repositoryUrl} canUpdate={canMutateProject}
       onSaved={() => { void refreshProject(); }} />
-    <ArchitectureDiscoveryPanel projectId={projectId} existingExpectedModel={project.expectedModel} existingTargetConfig={project.targetConfig}
+    <ArchitectureDiscoveryPanel key={bindingRevision} projectId={projectId} existingExpectedModel={project.expectedModel} existingTargetConfig={project.targetConfig}
       canUpdate={canMutateProject} onSaved={() => { void refreshProject(); }} />
     <RequirementEditor projectId={projectId} model={project.expectedModel} targetConfig={project.targetConfig}
       canUpdate={canMutateProject} onSaved={() => { void refreshProject(); }} />

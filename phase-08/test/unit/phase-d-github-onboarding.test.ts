@@ -6,6 +6,7 @@ import test from "node:test";
 import type { PublicRouteContext } from "../../../phase-06/src/api/server.js";
 import { GitHubWebhookApiRoutes } from "../../src/api/github-webhook-api.js";
 import { GitHubInstallationCallbackApiRoutes } from "../../src/api/github-installation-callback-api.js";
+import { ProjectGitHubBindingApi } from "../../src/api/project-github-binding-api.js";
 import { GitHubAppUserOAuthClient } from "../../src/github/app-user-oauth.js";
 import { isValidGitBranchName, normalizeGitBranchName } from "../../src/github/branch-validation.js";
 import {
@@ -404,4 +405,63 @@ test("WorkspaceGitHubImportService blocks suspended installations and duplicate 
     }),
     (err: unknown) => err instanceof WorkspaceGitHubImportError && err.statusCode === 409 && err.details?.existingProjectId === "proj-existing"
   );
+});
+
+test("ProjectGitHubBindingApi PATCH validates { branch } strictly and returns updated binding", async () => {
+  let receivedBranch: string | null = null;
+  const identities = { async resolve() { return { id: "user-1" }; } } as never;
+  const service = {
+    async updateBranch(input: { branch: string }) {
+      receivedBranch = input.branch;
+      return {
+        binding: {
+          id: "binding-1",
+          installationRecordId: "inst-1",
+          repositoryId: 1479593594n,
+          githubRepositoryId: 1479593594n,
+          ownerLogin: "Bhosalesoham675",
+          repositoryName: "cloudpilot-onboarding-test",
+          selectedBranch: input.branch,
+          defaultBranch: "main",
+          status: "active",
+          createdAt: new Date("2026-12-01T00:00:00Z"),
+          updatedAt: new Date("2026-12-01T01:00:00Z")
+        },
+        changed: true
+      };
+    }
+  } as never;
+  const api = new ProjectGitHubBindingApi(identities, service, {
+    expectedIssuer: "https://github.com/login/oauth",
+    allowFirstUseProvisioning: false
+  });
+
+  const makeCtx = (body: unknown) => {
+    let status = 0;
+    let payload: unknown = null;
+    return {
+      pathname: "/api/v1/organizations/11111111-1111-4111-8111-111111111111/projects/proj-1/github-repository",
+      method: "PATCH",
+      identity: { issuer: "https://github.com/login/oauth", subject: "123", tenantId: "t1", userId: "u1", roles: ["admin"] },
+      async parseJsonBody() { return body; },
+      sendJson(s: number, d: unknown) { status = s; payload = d; },
+      result: () => ({ status, payload })
+    };
+  };
+
+  const badExtra = makeCtx({ branch: "test/branch", extra: true });
+  await api.handle(badExtra as never);
+  assert.equal(badExtra.result().status, 400);
+
+  const badType = makeCtx({ branch: 123 });
+  await api.handle(badType as never);
+  assert.equal(badType.result().status, 400);
+
+  const valid = makeCtx({ branch: "test/phase-d-branch" });
+  await api.handle(valid as never);
+  assert.equal(receivedBranch, "test/phase-d-branch");
+  assert.equal(valid.result().status, 200);
+  const resPayload = valid.result().payload as { changed: boolean; binding: { selectedBranch: string } };
+  assert.equal(resPayload.changed, true);
+  assert.equal(resPayload.binding.selectedBranch, "test/phase-d-branch");
 });
