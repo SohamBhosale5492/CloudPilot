@@ -52,6 +52,90 @@ export interface OnboardingDiscoveredFact {
   evidence: Array<{ path: string; line: number; claim: string }>;
 }
 
+export type ServiceRole = "application" | "database" | "cache" | "broker" | "monitoring" | "infrastructure";
+
+export interface ParsedPortMapping {
+  raw: string;
+  hostIp?: string;
+  publishedPort?: number;
+  targetPort?: number;
+  protocol: "tcp" | "udp";
+}
+
+export type SignalAssessmentStatus =
+  | "source_detected"
+  | "instrumentation_declared"
+  | "collector_configured"
+  | "not_detected"
+  | "setup_recommended"
+  | "needs_confirmation"
+  | "unsupported";
+
+export interface SignalAssessment {
+  status: SignalAssessmentStatus;
+  summary: string;
+  prerequisites: string[];
+  evidence: Array<{ path: string; line: number; claim: string }>;
+}
+
+export interface DiscoveredEndpoint {
+  method: string;
+  path: string;
+  kind: "health" | "readiness" | "liveness" | "metrics" | "api";
+  evidence: { path: string; line: number; claim: string };
+}
+
+export interface ClassifiedDependency {
+  target: string;
+  relationship: "startup_dependency" | "data_store" | "cache_store" | "message_broker";
+  evidence?: { path: string; line: number; claim: string };
+}
+
+export interface EnrichedDiscoveredService {
+  id: string;
+  name: string;
+  role: ServiceRole;
+  workloadType: "compose-service" | "kubernetes-workload" | "source-service";
+  deploymentType: string;
+  image?: string;
+  buildContext?: string;
+  languages: string[];
+  runtimes: string[];
+  frameworks: string[];
+  ports: string[];
+  portBindings: ParsedPortMapping[];
+  dependencies: ClassifiedDependency[];
+  endpoints: DiscoveredEndpoint[];
+  observabilityAssessment: Record<"health" | "metrics" | "logs" | "traces" | "alerts", SignalAssessment>;
+  source: { file: string; format: string };
+}
+
+export interface DetectedTechnologyProfile {
+  languages: string[];
+  runtimes: string[];
+  frameworks: string[];
+  packageManagers: string[];
+  deploymentTypes: string[];
+  entryPoints: string[];
+  manifests: string[];
+  fullSourceAnalysisSupported: boolean;
+  unsupportedEcosystemNotes: string[];
+  evidence: Array<{ path: string; line: number; claim: string }>;
+}
+
+export type DiscoveryFreshnessState =
+  | "not_analyzed"
+  | "up_to_date"
+  | "outdated"
+  | "refresh_failed"
+  | "authorization_unavailable";
+
+export interface DiscoveryFreshnessMetadata {
+  state: DiscoveryFreshnessState;
+  reason: string;
+  latestCommitSha?: string;
+}
+
 export interface OnboardingRecommendation {
   id: string;
   signal: "metric" | "log" | "trace" | "health" | "alert";
@@ -60,6 +144,8 @@ export interface OnboardingRecommendation {
   rationale: string;
   confidence: "high" | "medium" | "needs_input";
   selectedByDefault: boolean;
+  instrumentationRequired?: boolean;
+  prerequisites?: string[];
   requirement: import("./api").ExpectedObservabilityModel["requirements"][number];
   metricConfig?: {
     serviceName: string;
@@ -81,11 +167,15 @@ export interface OnboardingHumanInput {
 }
 
 export interface GitHubOnboardingDiscoveryResult {
+  engineVersion?: string;
   status: "success" | "partial" | "unsupported" | "invalid";
   sourceDigest: string;
+  technologies?: DetectedTechnologyProfile;
+  services?: EnrichedDiscoveredService[];
   repository: {
     owner: string;
     name: string;
+    private?: boolean;
     branch?: string;
     defaultBranch: string;
     commitSha: string;
@@ -95,6 +185,7 @@ export interface GitHubOnboardingDiscoveryResult {
   sourceAnalysis: SourceObservabilityAnalysis;
   facts: OnboardingDiscoveredFact[];
   recommendations: OnboardingRecommendation[];
+  sourceEvidence?: Array<{ path: string; line: number; claim: string }>;
   suggestedTargetConfig: {
     prometheusBaseUrl?: string;
     healthBaseUrl?: string;
@@ -112,4 +203,12 @@ export interface GitHubOnboardingDiscoveryResult {
   };
   humanInputs: OnboardingHumanInput[];
   diagnostics: string[];
+  discoveredAt?: string;
+  freshness?: DiscoveryFreshnessMetadata;
+}
+
+export interface PersistedDiscoveryResponse {
+  snapshot: GitHubOnboardingDiscoveryResult | null;
+  freshness: DiscoveryFreshnessMetadata;
+  discoveredAt: string | null;
 }

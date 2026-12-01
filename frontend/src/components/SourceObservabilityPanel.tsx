@@ -55,7 +55,7 @@ export function SourceObservabilityPanel({ projectId, existingExpectedModel, can
 
   return <section className="surface-panel mb-4" aria-labelledby="source-analysis-title">
     <div className="section-heading"><div><h2 id="source-analysis-title">Repository source observability analysis</h2>
-      <p>Analyze a local source snapshot with deterministic Node.js/Express rules. CloudPilot does not fetch GitHub source; the selected files are analyzed in memory and not written to the application filesystem.</p></div></div>
+      <p>Manual local source upload: analyze a selected local folder snapshot in memory with deterministic Node.js/Express rules (files are never written to disk). For connected GitHub repositories, use the authorized GitHub discovery workflow above.</p></div></div>
     <div className="alert alert-warning">Do not select environment files, credentials, private keys, or unrelated source. Only supported JavaScript/TypeScript, package JSON, and YAML files are accepted.</div>
     <label className="form-label" htmlFor="source-snapshot">Application and monitoring source files</label>
     <input id="source-snapshot" className="form-control" type="file" multiple disabled={!canUpdate || busy}

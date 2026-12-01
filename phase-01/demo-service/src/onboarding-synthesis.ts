@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -24,6 +25,16 @@ import {
   type SourceObservabilityAnalysis,
   type SourceSnapshotFile
 } from "./source-observability-analysis";
+import {
+  classifyServiceDependencies,
+  classifyServiceRole,
+  detectRepositoryTechnologies,
+  parseComposePortMapping,
+  type ClassifiedDependency,
+  type DetectedTechnologyProfile,
+  type ParsedPortMapping,
+  type ServiceRole
+} from "./technology-detection";
 
 export interface OnboardingDiscoveredFact {
   id: string;
@@ -41,6 +52,48 @@ export interface OnboardingMetricConfig {
   maxEvidenceAgeMs: number;
 }
 
+export type SignalAssessmentStatus =
+  | "source_detected"
+  | "instrumentation_declared"
+  | "collector_configured"
+  | "not_detected"
+  | "setup_recommended"
+  | "needs_confirmation"
+  | "unsupported";
+
+export interface SignalAssessment {
+  status: SignalAssessmentStatus;
+  summary: string;
+  prerequisites: string[];
+  evidence: SourceLineEvidence[];
+}
+
+export interface DiscoveredEndpoint {
+  method: string;
+  path: string;
+  kind: "health" | "readiness" | "liveness" | "metrics" | "api";
+  evidence: SourceLineEvidence;
+}
+
+export interface EnrichedDiscoveredService {
+  id: string;
+  name: string;
+  role: ServiceRole;
+  workloadType: "compose-service" | "kubernetes-workload" | "source-service";
+  deploymentType: string;
+  image?: string;
+  buildContext?: string;
+  languages: string[];
+  runtimes: string[];
+  frameworks: string[];
+  ports: string[];
+  portBindings: ParsedPortMapping[];
+  dependencies: ClassifiedDependency[];
+  endpoints: DiscoveredEndpoint[];
+  observabilityAssessment: Record<"health" | "metrics" | "logs" | "traces" | "alerts", SignalAssessment>;
+  source: { file: string; format: string };
+}
+
 export interface OnboardingRecommendation {
   id: string;
   signal: ExpectedRequirement["signal"];
@@ -49,6 +102,8 @@ export interface OnboardingRecommendation {
   rationale: string;
   confidence: "high" | "medium" | "needs_input";
   selectedByDefault: boolean;
+  instrumentationRequired?: boolean;
+  prerequisites?: string[];
   requirement: ExpectedRequirement;
   metricConfig?: OnboardingMetricConfig;
   evidence: SourceLineEvidence[];
@@ -64,12 +119,16 @@ export interface OnboardingHumanInput {
 }
 
 export interface RepositoryOnboardingPlan {
+  engineVersion: "cloudpilot.discovery.v2";
   status: "success" | "partial" | "unsupported" | "invalid";
   sourceDigest: string;
+  technologies: DetectedTechnologyProfile;
+  services: EnrichedDiscoveredService[];
   architecture: ArchitectureDiscoveryResult;
   sourceAnalysis: SourceObservabilityAnalysis;
   facts: OnboardingDiscoveredFact[];
   recommendations: OnboardingRecommendation[];
+  sourceEvidence: SourceLineEvidence[];
   suggestedTargetConfig: {
     prometheusBaseUrl?: string;
     healthBaseUrl?: string;
@@ -485,12 +544,16 @@ function detectConfiguredHealthEndpoints(files: readonly SourceSnapshotFile[]): 
 export async function synthesizeRepositoryOnboarding(files: readonly SourceSnapshotFile[]): Promise<RepositoryOnboardingPlan> {
   if (!Array.isArray(files) || files.length === 0) {
     return {
+      engineVersion: "cloudpilot.discovery.v2",
       status: "invalid",
-      sourceDigest: analyzeNodeExpressSource([]).sourceDigest,
+      sourceDigest: createHash("sha256").digest("hex"),
+      technologies: detectRepositoryTechnologies([]),
+      services: [],
       architecture: { status: "invalid", model: { schemaVersion: "cloudpilot.architecture.v1", services: [], resources: [] }, diagnostics: [] },
       sourceAnalysis: analyzeNodeExpressSource([]),
       facts: [],
       recommendations: [],
+      sourceEvidence: [],
       suggestedTargetConfig: { metricConfigs: {} },
       humanInputs: [],
       diagnostics: ["At least one repository file is required for onboarding discovery."]
@@ -504,12 +567,16 @@ export async function synthesizeRepositoryOnboarding(files: readonly SourceSnaps
     if (!isSafePath(norm)) {
       const bad = analyzeNodeExpressSource([file]);
       return {
+        engineVersion: "cloudpilot.discovery.v2",
         status: "invalid",
         sourceDigest: bad.sourceDigest,
+        technologies: detectRepositoryTechnologies([]),
+        services: [],
         architecture: { status: "invalid", model: { schemaVersion: "cloudpilot.architecture.v1", services: [], resources: [] }, diagnostics: [] },
         sourceAnalysis: bad,
         facts: [],
         recommendations: [],
+        sourceEvidence: [],
         suggestedTargetConfig: { metricConfigs: {} },
         humanInputs: [],
         diagnostics: [`Rejected unsafe repository file path "${file.path}".`]
@@ -521,7 +588,9 @@ export async function synthesizeRepositoryOnboarding(files: readonly SourceSnaps
   normalizedFiles.sort((a, b) => a.path.localeCompare(b.path));
   const manifestFiles = normalizedFiles.filter(isManifestFile);
   const architecture = await discoverManifests(manifestFiles);
-  const rootSourceAnalysis = analyzeNodeExpressSource(normalizedFiles);
+  const technologies = detectRepositoryTechnologies(normalizedFiles);
+  const sourceTestableFiles = normalizedFiles.filter((f) => /\.(?:js|cjs|mjs|ts|json|yaml|yml)$/i.test(f.path));
+  const rootSourceAnalysis = analyzeNodeExpressSource(sourceTestableFiles);
 
   const facts: OnboardingDiscoveredFact[] = [];
   const recommendations: OnboardingRecommendation[] = [];
@@ -589,7 +658,12 @@ export async function synthesizeRepositoryOnboarding(files: readonly SourceSnaps
         const svcName = parsePackageServiceName(subset) ?? (dir ? dir.replace(/\/$/, "") : rootSourceAnalysis.serviceName) ?? "application";
         serviceGroups.push({ serviceName: svcName, prefix: dir, files: subset, ports: [] });
       }
-    } else {
+    } else if (
+      rootSourceAnalysis.routes.length > 0
+      || rootSourceAnalysis.expectedModel.requirements.length > 0
+      || technologies.languages.length > 0
+      || technologies.frameworks.length > 0
+    ) {
       serviceGroups.push({
         serviceName: rootSourceAnalysis.serviceName ?? "application",
         prefix: "",
@@ -626,12 +700,58 @@ export async function synthesizeRepositoryOnboarding(files: readonly SourceSnaps
   const aggregatedRequirements: ExpectedRequirement[] = [];
   const aggregatedEvidence: Record<string, SourceLineEvidence[]> = {};
 
+  const enrichedServices: EnrichedDiscoveredService[] = [];
+
+  for (const svc of architecture.model.services) {
+    const role = classifyServiceRole(svc);
+    const hasServiceGroup = role === "application" && serviceGroups.some((g) => g.serviceName === svc.name);
+    if (role !== "application" || !hasServiceGroup) {
+      enrichedServices.push({
+        id: svc.id,
+        name: svc.name,
+        role,
+        workloadType: svc.workloadType,
+        deploymentType: svc.source.format === "docker-compose" ? "Docker Compose" : "Kubernetes",
+        image: svc.image,
+        buildContext: svc.buildContext,
+        languages: [],
+        runtimes: [],
+        frameworks: [],
+        ports: svc.ports,
+        portBindings: svc.ports.map(parseComposePortMapping),
+        dependencies: classifyServiceDependencies(svc, architecture.model.services),
+        endpoints: [],
+        observabilityAssessment: role !== "application"
+          ? {
+              health: { status: "unsupported", summary: `${role} component managed via container image; probe verification applies to application services.`, prerequisites: [], evidence: [] },
+              metrics: { status: "unsupported", summary: `${role} infrastructure component; metric verification applies to application services.`, prerequisites: [], evidence: [] },
+              logs: { status: "unsupported", summary: `${role} infrastructure component; log verification applies to application services.`, prerequisites: [], evidence: [] },
+              traces: { status: "unsupported", summary: `${role} infrastructure component; trace verification applies to application services.`, prerequisites: [], evidence: [] },
+              alerts: { status: "unsupported", summary: "Evaluated via service-level rules.", prerequisites: [], evidence: [] }
+            }
+          : {
+              health: { status: "needs_confirmation", summary: "Declared in manifest without matching source files in snapshot.", prerequisites: ["Confirm health endpoint or source directory"], evidence: [] },
+              metrics: { status: "needs_confirmation", summary: "Declared in manifest without matching source files in snapshot.", prerequisites: ["Confirm Prometheus metrics or instrumentation"], evidence: [] },
+              logs: { status: "needs_confirmation", summary: "Declared in manifest without matching source files in snapshot.", prerequisites: ["Confirm structured logging / Loki label"], evidence: [] },
+              traces: { status: "needs_confirmation", summary: "Declared in manifest without matching source files in snapshot.", prerequisites: ["Confirm OpenTelemetry / Jaeger setup"], evidence: [] },
+              alerts: { status: "needs_confirmation", summary: "No Prometheus alert rule YAML detected.", prerequisites: ["Configure Prometheus alert rules"], evidence: [] }
+            },
+        source: { file: svc.source.file, format: svc.source.format }
+      });
+    }
+  }
+
   for (const group of serviceGroups) {
-    const svcFiles = group.prefix === ""
+    const svcFilesAll = group.prefix === ""
       ? group.files
       : group.files.filter((f) => f.path.startsWith(group.prefix));
-    const analysis = analyzeNodeExpressSource(svcFiles.length > 0 ? svcFiles : group.files);
+    const svcSourceFiles = (svcFilesAll.length > 0 ? svcFilesAll : group.files)
+      .filter((f) => /\.(?:js|cjs|mjs|ts|json|yaml|yml)$/i.test(f.path));
+    const analysis = analyzeNodeExpressSource(svcSourceFiles);
+    const groupTech = detectRepositoryTechnologies(svcFilesAll.length > 0 ? svcFilesAll : group.files);
     const serviceName = group.serviceName;
+    const manifestSvc = appServices.find((s) => s.name === serviceName);
+    const serviceMetricReqsCountBefore = recommendations.length;
 
     for (const req of analysis.expectedModel.requirements) {
       if (req.signal !== "metric") continue;
@@ -657,16 +777,19 @@ export async function synthesizeRepositoryOnboarding(files: readonly SourceSnaps
       if (analysis.evidenceByRequirement[req.id]) aggregatedEvidence[recId] = analysis.evidenceByRequirement[req.id];
     }
 
-    const codeCounters = detectPromClientCounters(svcFiles);
+    const codeCounters = detectPromClientCounters(svcSourceFiles);
     const cfgMetrics = detectConfigMetrics(group.files);
-    const nonHealthRoutes = analysis.routes.filter((r) => !/^\/(?:health|healthz|ready|readyz|metrics)$/i.test(r.path));
+    const nonHealthRoutes = analysis.routes.filter((r) => !/^\/(?:health|healthz|ready|readyz|live|livez|metrics)$/i.test(r.path));
     const primaryRoute = nonHealthRoutes.find((r) => r.method === "POST") ?? nonHealthRoutes[0];
 
     for (const decl of codeCounters) {
       if (recommendations.some((r) => r.signal === "metric" && r.serviceName === serviceName && r.requirement.signal === "metric" && r.requirement.metricName === decl.metricName)) {
         continue;
       }
-      const cfgMatch = cfgMetrics.find((m) => m.metricName === decl.metricName);
+      const cfgMatch = cfgMetrics.find((m) =>
+        m.metricName === decl.metricName &&
+        (!m.serviceName || m.serviceName === serviceName)
+      );
       const isHttpMetric = /http.*requests/i.test(decl.metricName);
       const matchedNonHealthRoute = isHttpMetric
         ? primaryRoute
@@ -717,41 +840,139 @@ export async function synthesizeRepositoryOnboarding(files: readonly SourceSnaps
       if (metricConfig) suggestedMetricConfigs[recId] = metricConfig;
     }
 
+    const hasMetricRecs = recommendations.length > serviceMetricReqsCountBefore;
+    if (!hasMetricRecs && (analysis.routes.length > 0 || groupTech.frameworks.includes("Express"))) {
+      const nonRootRoutes = nonHealthRoutes.filter((r) => r.path !== "/");
+      const candidateRoutes = nonRootRoutes.length > 0 ? nonRootRoutes : (nonHealthRoutes.length > 0 ? nonHealthRoutes : analysis.routes);
+      const primaryGet = candidateRoutes.find((r) => r.method === "GET");
+      const primaryWrite = candidateRoutes.find((r) => r.method === "POST" || r.method === "PUT" || r.method === "PATCH");
+      const selectedRoutes = Array.from(
+        new Map(
+          [primaryGet, primaryWrite, candidateRoutes[0]]
+            .filter((r): r is NonNullable<typeof r> => Boolean(r))
+            .map((r) => [`${r.method} ${r.path}`, r])
+        ).values()
+      ).slice(0, 2);
+      const targetRoute = primaryRoute ?? candidateRoutes[0];
+      const routePath = targetRoute?.path ?? "/";
+      const routeMethod = targetRoute?.method ?? "GET";
+      const routeSummaryList = candidateRoutes.slice(0, 4).map((r) => `${r.method} ${r.path}`).join(", ");
+      const routeEv = targetRoute ? [targetRoute.evidence] : [];
+
+      for (const routeEntry of selectedRoutes.length > 0 ? selectedRoutes : [{ path: routePath, method: routeMethod, evidence: targetRoute?.evidence }]) {
+        const routeSlug = `${routeEntry.method}-${routeEntry.path}`.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+        const countId = allocId(selectedRoutes.length > 1 ? `${serviceName}-http-requests-${routeSlug}` : `${serviceName}-http-requests-total`);
+        const countReq: ExpectedMetricRequirement = { id: countId, signal: "metric", metricName: "http_requests_total", dimensions: ["service", "method", "route"] };
+        const countCfg: OnboardingMetricConfig = { serviceName, route: routeEntry.path, method: routeEntry.method, minimumCount: 1, maxEvidenceAgeMs: 300_000 };
+        recommendations.push({
+          id: countId,
+          signal: "metric",
+          serviceName,
+          title: `${serviceName}: HTTP request count (${routeEntry.method} ${routeEntry.path})`,
+          rationale: `Recommended HTTP request volume counter (http_requests_total) for ${groupTech.frameworks[0] ?? "Express"} route ${routeEntry.method} ${routeEntry.path}${routeSummaryList ? ` (discovered routes: ${routeSummaryList})` : ""}. Requires instrumentation before runtime verification.`,
+          confidence: "needs_input",
+          selectedByDefault: false,
+          instrumentationRequired: true,
+          prerequisites: ["Install prom-client or @opentelemetry/sdk-metrics and expose /metrics", "Configure Prometheus scrape target"],
+          requirement: countReq,
+          metricConfig: countCfg,
+          evidence: routeEntry.evidence ? [routeEntry.evidence] : routeEv,
+          humanInputsNeeded: ["Instrument http_requests_total and confirm metric name/threshold before scanning."]
+        });
+        suggestedMetricConfigs[countId] = countCfg;
+
+        const durId = allocId(selectedRoutes.length > 1 ? `${serviceName}-http-request-duration-${routeSlug}` : `${serviceName}-http-request-duration`);
+        const durReq: ExpectedMetricRequirement = { id: durId, signal: "metric", metricName: "http_request_duration_seconds_count", dimensions: ["service", "method", "route"] };
+        const durCfg: OnboardingMetricConfig = { serviceName, route: routeEntry.path, method: routeEntry.method, minimumCount: 1, maxEvidenceAgeMs: 300_000 };
+        recommendations.push({
+          id: durId,
+          signal: "metric",
+          serviceName,
+          title: `${serviceName}: HTTP request latency (${routeEntry.method} ${routeEntry.path})`,
+          rationale: `Recommended latency histogram (http_request_duration_seconds) to track p50/p95/p99 response times on ${routeEntry.method} ${routeEntry.path}.`,
+          confidence: "needs_input",
+          selectedByDefault: false,
+          instrumentationRequired: true,
+          prerequisites: ["Record request latency histogram in middleware", "Configure Prometheus scrape target"],
+          requirement: durReq,
+          metricConfig: durCfg,
+          evidence: routeEntry.evidence ? [routeEntry.evidence] : routeEv,
+          humanInputsNeeded: ["Instrument latency histogram and confirm exact metric name before scanning."]
+        });
+        suggestedMetricConfigs[durId] = durCfg;
+      }
+
+      const errId = allocId(`${serviceName}-http-error-counter`);
+      const errReq: ExpectedMetricRequirement = { id: errId, signal: "metric", metricName: "http_server_errors_total", dimensions: ["service", "method", "route", "status_code"] };
+      const errCfg: OnboardingMetricConfig = { serviceName, route: routePath, method: routeMethod, minimumCount: 1, maxEvidenceAgeMs: 300_000 };
+      recommendations.push({
+        id: errId,
+        signal: "metric",
+        serviceName,
+        title: `${serviceName}: HTTP 5xx error counter (http_server_errors_total)`,
+        rationale: "Recommended 5xx error counter metric (not an error-rate ratio by itself). To monitor an actual error rate, pair this counter or status_code-labeled http_requests_total with a Prometheus ratio alert such as rate(http_server_errors_total[5m]) / rate(http_requests_total[5m]) > 0.05.",
+        confidence: "needs_input",
+        selectedByDefault: false,
+        instrumentationRequired: true,
+        prerequisites: [
+          "Track 5xx responses via a dedicated error counter or status_code label on http_requests_total",
+          "Compute error rate in Prometheus using rate(errors[5m]) / rate(requests[5m]) rather than a raw counter threshold"
+        ],
+        requirement: errReq,
+        metricConfig: errCfg,
+        evidence: routeEv,
+        humanInputsNeeded: ["Instrument 5xx error counter and configure a Prometheus error-rate alert expression before scanning."]
+      });
+      suggestedMetricConfigs[errId] = errCfg;
+    }
+
     const healthReqs = analysis.expectedModel.requirements.filter((r): r is ExpectedHealthCheckRequirement => r.signal === "health");
     const cfgHealth = detectConfiguredHealthEndpoints(group.files);
-    const chosenHealthEndpoint = healthReqs.find((r) => /ready/i.test(r.endpoint))?.endpoint
-      ?? cfgHealth.find((h) => /ready/i.test(h.endpoint))?.endpoint
-      ?? healthReqs[0]?.endpoint
-      ?? cfgHealth[0]?.endpoint;
-    if (chosenHealthEndpoint) {
-      const recId = allocId(`${serviceName}-${chosenHealthEndpoint.replace(/\//g, "")}-health`);
+    const seenHealthPaths = new Set<string>();
+    const allHealthCandidates: Array<{ endpoint: string; evidence: SourceLineEvidence[]; configGated: boolean }> = [];
+    for (const req of healthReqs) {
+      if (seenHealthPaths.has(req.endpoint)) continue;
+      seenHealthPaths.add(req.endpoint);
+      allHealthCandidates.push({
+        endpoint: req.endpoint,
+        evidence: analysis.evidenceByRequirement[req.id] ?? [],
+        configGated: false
+      });
+    }
+    for (const cfgH of cfgHealth) {
+      if (seenHealthPaths.has(cfgH.endpoint)) continue;
+      seenHealthPaths.add(cfgH.endpoint);
+      allHealthCandidates.push({
+        endpoint: cfgH.endpoint,
+        evidence: [cfgH.evidence],
+        configGated: cfgH.enabled === false
+      });
+    }
+    for (const hc of allHealthCandidates) {
+      const recId = allocId(`${serviceName}-${hc.endpoint.replace(/\//g, "")}-health`);
       const healthReq: ExpectedHealthCheckRequirement = {
         id: recId,
         signal: "health",
         kind: "http",
-        endpoint: chosenHealthEndpoint,
+        endpoint: hc.endpoint,
         serviceName
       };
-      const ev = [
-        ...healthReqs.flatMap((h) => analysis.evidenceByRequirement[h.id] ?? []),
-        ...cfgHealth.map((h) => h.evidence)
-      ];
       recommendations.push({
         id: recId,
         signal: "health",
         serviceName,
-        title: `${serviceName}: HTTP health probe ${chosenHealthEndpoint}`,
-        rationale: `Detected ${chosenHealthEndpoint} endpoint definition${cfgHealth.some((h) => h.enabled === false) ? " (configuration-gated)" : ""}.`,
+        title: `${serviceName}: HTTP health probe ${hc.endpoint}`,
+        rationale: `Detected ${hc.endpoint} endpoint definition${hc.configGated ? " (configuration-gated)" : ""}.`,
         confidence: "high",
         selectedByDefault: true,
         requirement: healthReq,
-        evidence: ev.slice(0, 4),
+        evidence: hc.evidence.slice(0, 4),
         humanInputsNeeded: []
       });
       aggregatedRequirements.push(healthReq);
     }
 
-    const detectedLog = detectStructuredLogFields(svcFiles);
+    const detectedLog = detectStructuredLogFields(svcSourceFiles);
     if (detectedLog) {
       const recId = allocId(`${serviceName}-structured-logs`);
       const logReq: ExpectedLogRequirement = {
@@ -780,10 +1001,32 @@ export async function synthesizeRepositoryOnboarding(files: readonly SourceSnaps
         humanInputsNeeded: lokiLabel ? [] : ["Confirm Loki service stream label."]
       });
       aggregatedRequirements.push(logReq);
+    } else if (analysis.routes.length > 0 || groupTech.frameworks.includes("Express")) {
+      const recId = allocId(`${serviceName}-structured-logs`);
+      const logReq: ExpectedLogRequirement = {
+        id: recId,
+        signal: "log",
+        fields: ["level", "message", "service", "correlation_id"],
+        serviceName
+      };
+      recommendations.push({
+        id: recId,
+        signal: "log",
+        serviceName,
+        title: `${serviceName}: Structured JSON logging & correlation IDs`,
+        rationale: "No structured JSON logger with correlation_id/trace_id fields was detected. Emitting structured logs enables automated Loki verification.",
+        confidence: "needs_input",
+        selectedByDefault: false,
+        instrumentationRequired: true,
+        prerequisites: ["Add structured JSON logger (e.g., pino or winston) with level, message, service, correlation_id", "Ship logs to Loki"],
+        requirement: logReq,
+        evidence: [],
+        humanInputsNeeded: ["Add structured JSON logging and confirm Loki URL and stream label."]
+      });
     }
 
     const traceReqSource = analysis.expectedModel.requirements.find((r): r is ExpectedTraceRequirement => r.signal === "trace");
-    const hasOtelSetup = Boolean(traceReqSource) || svcFiles.some((f) => /NodeTracerProvider|OTEL_EXPORTER_OTLP|tracing\.ya?ml|W3CTraceContextPropagator/i.test(f.content));
+    const hasOtelSetup = Boolean(traceReqSource) || svcSourceFiles.some((f) => /NodeTracerProvider|OTEL_EXPORTER_OTLP|tracing\.ya?ml|W3CTraceContextPropagator/i.test(f.content));
     if (hasOtelSetup) {
       const recId = allocId(`${serviceName}-distributed-tracing`);
       const traceReq: ExpectedTraceRequirement = {
@@ -793,7 +1036,7 @@ export async function synthesizeRepositoryOnboarding(files: readonly SourceSnaps
       };
       const traceEv = traceReqSource
         ? (analysis.evidenceByRequirement[traceReqSource.id] ?? [])
-        : svcFiles
+        : svcSourceFiles
             .filter((f) => /NodeTracerProvider|OTEL_EXPORTER_OTLP|tracing\.ya?ml/i.test(f.content))
             .slice(0, 2)
             .map((f) => ({ path: f.path, line: lineOf(f.content, "tracing"), claim: `Tracing configuration/instrumentation in ${f.path}` }));
@@ -810,7 +1053,84 @@ export async function synthesizeRepositoryOnboarding(files: readonly SourceSnaps
         humanInputsNeeded: []
       });
       aggregatedRequirements.push(traceReq);
+    } else if (analysis.routes.length > 0 || groupTech.frameworks.includes("Express")) {
+      const recId = allocId(`${serviceName}-otel-tracing`);
+      const traceReq: ExpectedTraceRequirement = {
+        id: recId,
+        signal: "trace",
+        serviceName
+      };
+      recommendations.push({
+        id: recId,
+        signal: "trace",
+        serviceName,
+        title: `${serviceName}: OpenTelemetry distributed tracing`,
+        rationale: "No OpenTelemetry tracer or span instrumentation was detected. Distributed tracing connects HTTP requests to downstream dependencies.",
+        confidence: "needs_input",
+        selectedByDefault: false,
+        instrumentationRequired: true,
+        prerequisites: ["Initialize @opentelemetry/sdk-node / NodeTracerProvider", "Export OTLP spans to Jaeger or OpenTelemetry Collector"],
+        requirement: traceReq,
+        evidence: [],
+        humanInputsNeeded: ["Instrument OpenTelemetry tracing and confirm Jaeger backend URL."]
+      });
     }
+
+    const discoveredEndpoints: DiscoveredEndpoint[] = analysis.routes.map((r) => ({
+      method: r.method,
+      path: r.path,
+      kind: /^\/(?:ready|readyz)$/i.test(r.path) ? "readiness"
+        : /^\/(?:live|livez)$/i.test(r.path) ? "liveness"
+          : /^\/(?:health|healthz)$/i.test(r.path) ? "health"
+            : r.path === "/metrics" ? "metrics" : "api",
+      evidence: r.evidence
+    }));
+    const hasAlertEvidence = normalizedFiles.some((f) => /alert:\s*[A-Za-z_]/m.test(f.content));
+    const svcObsAssessment: EnrichedDiscoveredService["observabilityAssessment"] = {
+      health: allHealthCandidates.length > 0
+        ? { status: "source_detected", summary: `Detected HTTP probe endpoint(s): ${allHealthCandidates.map((h) => h.endpoint).join(", ")}.`, prerequisites: [], evidence: allHealthCandidates.flatMap((h) => h.evidence).slice(0, 4) }
+        : { status: "setup_recommended", summary: "No HTTP /health or /ready endpoint detected.", prerequisites: ["Expose GET /health and/or GET /ready endpoint"], evidence: [] },
+      metrics: hasMetricRecs
+        ? { status: "instrumentation_declared", summary: "Detected metric instrumentation in source/config.", prerequisites: suggestedTargetConfig.prometheusBaseUrl ? [] : ["Configure Prometheus base URL"], evidence: [] }
+        : { status: "setup_recommended", summary: "No Prometheus or OpenTelemetry metric instrumentation detected.", prerequisites: ["Install prom-client or @opentelemetry/sdk-metrics", "Configure Prometheus scrape target"], evidence: [] },
+      logs: detectedLog
+        ? { status: "instrumentation_declared", summary: `Detected structured logging (${detectedLog.fields.join(", ")}).`, prerequisites: lokiLabel ? [] : ["Confirm Loki stream label"], evidence: [detectedLog.evidence] }
+        : { status: "setup_recommended", summary: "No structured JSON logger with correlation IDs detected.", prerequisites: ["Add structured JSON logger", "Ship logs to Loki"], evidence: [] },
+      traces: hasOtelSetup
+        ? { status: "instrumentation_declared", summary: "Detected OpenTelemetry tracing configuration.", prerequisites: suggestedTargetConfig.traceBackendUrl ? [] : ["Configure Jaeger backend URL"], evidence: [] }
+        : { status: "setup_recommended", summary: "No OpenTelemetry trace instrumentation detected.", prerequisites: ["Initialize OpenTelemetry Node SDK", "Configure Jaeger/OTLP endpoint"], evidence: [] },
+      alerts: hasAlertEvidence
+        ? { status: "collector_configured", summary: "Prometheus alert rule YAML detected.", prerequisites: [], evidence: [] }
+        : { status: "needs_confirmation", summary: "No Prometheus alert rule YAML detected; draft availability alert available for confirmation.", prerequisites: ["Configure Prometheus alert rules"], evidence: [] }
+    };
+
+    const effectiveLangs = groupTech.languages.length > 0 ? groupTech.languages : technologies.languages;
+    const effectiveRuntimes = groupTech.runtimes.length > 0 ? groupTech.runtimes : technologies.runtimes;
+    const effectiveFrameworks = groupTech.frameworks.length > 0 ? groupTech.frameworks : technologies.frameworks;
+    const effectivePorts = manifestSvc?.ports ?? group.ports;
+
+    enrichedServices.push({
+      id: manifestSvc?.id ?? `source:service:${slug(serviceName)}`,
+      name: serviceName,
+      role: "application",
+      workloadType: manifestSvc?.workloadType ?? "source-service",
+      deploymentType: manifestSvc?.source.format === "docker-compose"
+        ? "Docker Compose"
+        : manifestSvc?.source.format === "kubernetes"
+          ? "Kubernetes"
+          : (technologies.deploymentTypes[0] ?? "Source application"),
+      image: manifestSvc?.image,
+      buildContext: manifestSvc?.buildContext,
+      languages: effectiveLangs,
+      runtimes: effectiveRuntimes,
+      frameworks: effectiveFrameworks,
+      ports: effectivePorts,
+      portBindings: effectivePorts.map(parseComposePortMapping),
+      dependencies: manifestSvc ? classifyServiceDependencies(manifestSvc, architecture.model.services) : [],
+      endpoints: discoveredEndpoints,
+      observabilityAssessment: svcObsAssessment,
+      source: manifestSvc ? { file: manifestSvc.source.file, format: manifestSvc.source.format } : { file: groupTech.manifests[0] ?? "package.json", format: "source" }
+    });
   }
 
   const declaredAlerts = detectAlertRules(normalizedFiles);
@@ -892,16 +1212,50 @@ export async function synthesizeRepositoryOnboarding(files: readonly SourceSnaps
     requirements: aggregatedRequirements
   };
 
-  const diagnostics = [...rootSourceAnalysis.diagnostics];
+  const diagnostics = [...rootSourceAnalysis.diagnostics, ...technologies.unsupportedEcosystemNotes];
   for (const d of architecture.diagnostics) diagnostics.push(`${d.code}: ${d.message}`);
+  if (enrichedServices.length === 0 && recommendations.length === 0) {
+    diagnostics.push("No supported application services or architecture manifests were discovered in this repository.");
+  }
+
+  const allEvidence: SourceLineEvidence[] = [];
+  const seenEv = new Set<string>();
+  for (const ev of [
+    ...technologies.evidence,
+    ...facts.flatMap((f) => f.evidence),
+    ...recommendations.flatMap((r) => r.evidence)
+  ]) {
+    const key = `${ev.path}:${ev.line}:${ev.claim}`;
+    if (!seenEv.has(key)) {
+      seenEv.add(key);
+      allEvidence.push(ev);
+    }
+  }
 
   const status: RepositoryOnboardingPlan["status"] = recommendations.length > 0
     ? (architecture.status === "partial" ? "partial" : "success")
-    : (architecture.model.services.length > 0 ? "partial" : "unsupported");
+    : (enrichedServices.length > 0 || architecture.model.services.length > 0 ? "partial" : "unsupported");
+
+  let snapshotDigest = rootSourceAnalysis.sourceDigest;
+  if (!/^[0-9a-f]{64}$/i.test(snapshotDigest)) {
+    const hash = createHash("sha256");
+    for (const file of normalizedFiles) {
+      hash.update(file.path, "utf8");
+      hash.update("\0", "utf8");
+      hash.update(file.content, "utf8");
+      hash.update("\0", "utf8");
+    }
+    snapshotDigest = hash.digest("hex");
+  } else {
+    snapshotDigest = snapshotDigest.toLowerCase();
+  }
 
   return {
+    engineVersion: "cloudpilot.discovery.v2",
     status,
-    sourceDigest: rootSourceAnalysis.sourceDigest,
+    sourceDigest: snapshotDigest,
+    technologies,
+    services: enrichedServices,
     architecture,
     sourceAnalysis: {
       ...rootSourceAnalysis,
@@ -912,6 +1266,7 @@ export async function synthesizeRepositoryOnboarding(files: readonly SourceSnaps
     },
     facts,
     recommendations,
+    sourceEvidence: allEvidence.slice(0, 60),
     suggestedTargetConfig,
     humanInputs,
     diagnostics

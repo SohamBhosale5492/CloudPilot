@@ -231,8 +231,22 @@ test("source analysis apply commits model, evidence metadata, and audit in one t
 test("connected GitHub onboarding route enforces RBAC/tenant isolation and returns synthesized recommendations", async () => {
   const projects = new FakeProjects();
   const sampleOnboarding: GitHubOnboardingDiscoveryResponse = {
+    engineVersion: "cloudpilot.discovery.v2",
     status: "success",
     sourceDigest: "digest-1",
+    technologies: {
+      languages: ["JavaScript"],
+      runtimes: ["Node.js"],
+      frameworks: ["Express"],
+      packageManagers: ["npm"],
+      deploymentTypes: ["Docker Compose"],
+      entryPoints: ["server.js"],
+      manifests: ["package.json"],
+      fullSourceAnalysisSupported: true,
+      unsupportedEcosystemNotes: [],
+      evidence: []
+    },
+    services: [],
     repository: { owner: "octo", name: "store", defaultBranch: "main", commitSha: "a".repeat(40), githubRepositoryId: "42" },
     architecture: { status: "success", model: { schemaVersion: "cloudpilot.architecture.v1", services: [], resources: [] }, diagnostics: [] },
     sourceAnalysis: {
@@ -248,6 +262,7 @@ test("connected GitHub onboarding route enforces RBAC/tenant isolation and retur
     },
     facts: [{ id: "f1", category: "log", summary: "Loki label service", evidence: [] }],
     recommendations: [],
+    sourceEvidence: [],
     suggestedTargetConfig: { logServiceLabel: "service", metricConfigs: {} },
     humanInputs: [],
     diagnostics: []
@@ -276,4 +291,23 @@ test("connected GitHub onboarding route enforces RBAC/tenant isolation and retur
   const unbound = request("POST", "/api/v1/projects/unbound/github-onboarding/discover", identity("admin"), {});
   await routes.handle(unbound.context);
   assert.equal(unbound.response.status, 409);
+
+  const leakyReader: GitHubProjectOnboardingReader = {
+    async discoverProject() {
+      throw new Error("Invalid `prisma.projectDiscoverySnapshot.upsert()` invocation: ck_project_discovery_snapshots_digest");
+    },
+    async getLatestDiscovery() {
+      throw new Error("Raw PostgreSQL error 23514 on table project_discovery_snapshots");
+    }
+  };
+  const leakyRoutes = new ArchitectureApiRoutes(projects, undefined, undefined, leakyReader);
+  const postLeak = request("POST", "/api/v1/projects/p1/github-onboarding/discover", identity("admin"), {});
+  await leakyRoutes.handle(postLeak.context);
+  assert.equal(postLeak.response.status, 500);
+  assert.doesNotMatch(JSON.stringify(postLeak.response.body), /prisma|23514|ck_project_discovery_snapshots/i);
+
+  const getLeak = request("GET", "/api/v1/projects/p1/github-onboarding/discovery", identity("admin"), undefined);
+  await leakyRoutes.handle(getLeak.context);
+  assert.equal(getLeak.response.status, 500);
+  assert.doesNotMatch(JSON.stringify(getLeak.response.body), /prisma|23514|project_discovery_snapshots/i);
 });

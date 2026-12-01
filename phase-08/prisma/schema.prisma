@@ -62,7 +62,8 @@ model Project {
   organizationAuditEvents  AuditEvent[]                  @relation("AuditEventOrganizationProject")
   organizationEvents       OrganizationAuditEvent[]      @relation("OrganizationAuditProject")
   githubRepositoryBindings ProjectGitHubRepository[]
-  remediationExecutions   RemediationExecution[]
+  discoverySnapshot        ProjectDiscoverySnapshot?
+  remediationExecutions    RemediationExecution[]
 
   // Partial unique indexes uq_projects_org_name and uq_projects_legacy_tenant_name are SQL-managed.
   @@unique([tenantId, id])
@@ -271,6 +272,7 @@ model IdentityUser {
   approvedRemediations Remediation[] @relation("RemediationApprover")
   rejectedRemediations Remediation[] @relation("RemediationRejector")
   invalidatedRemediations Remediation[] @relation("RemediationInvalidator")
+  discoverySnapshots    ProjectDiscoverySnapshot[] @relation("DiscoverySnapshotActor")
 
   @@index([status, createdAt(sort: Desc)], map: "idx_identity_users_status_created")
   @@map("identity_users")
@@ -314,6 +316,7 @@ model Organization {
   remediationExecutions RemediationExecution[]
   scans             Scan[]
   findings          Finding[]
+  discoverySnapshots ProjectDiscoverySnapshot[]
 
   @@unique([createdByUserId, creationIdempotencyKey], map: "uq_organizations_creator_idempotency")
   @@index([status, createdAt(sort: Desc), id(sort: Desc)], map: "idx_organizations_status_created")
@@ -447,6 +450,7 @@ model ProjectGitHubRepository {
   connectedBy  IdentityUser                    @relation("GitHubRepositoryConnector", fields: [connectedByIdentityUserId], references: [id], onDelete: Restrict, map: "project_github_repositories_connected_by_fkey")
   remediations Remediation[]                   @relation("RemediationRepositoryBinding")
   remediationExecutions RemediationExecution[]
+  discoverySnapshots ProjectDiscoverySnapshot[]
 
   @@unique([tenantId, organizationId, projectId, id, githubRepositoryId], map: "uq_project_github_repo_remediation_ref")
   // SQL-managed unique key used to bind an execution to this binding's exact installation.
@@ -644,4 +648,37 @@ model AuthSession {
   @@index([identityUserId, revokedAt, expiresAt], map: "idx_auth_sessions_user_active")
   @@index([expiresAt], map: "idx_auth_sessions_expiry")
   @@map("auth_sessions")
+}
+
+model ProjectDiscoverySnapshot {
+  id                          String    @id @default(uuid()) @db.Uuid
+  tenantId                    String    @map("tenant_id")
+  organizationId              String    @map("organization_id") @db.Uuid
+  projectId                   String    @map("project_id")
+  repositoryBindingId         String    @map("repository_binding_id") @db.Uuid
+  githubRepositoryId          BigInt    @map("github_repository_id")
+  ownerLogin                  String    @map("owner_login") @db.VarChar(100)
+  repositoryName              String    @map("repository_name") @db.VarChar(100)
+  repositoryPrivate           Boolean   @default(false) @map("repository_private")
+  selectedBranch              String    @map("selected_branch") @db.VarChar(255)
+  defaultBranch               String    @map("default_branch") @db.VarChar(255)
+  commitSha                   String    @map("commit_sha") @db.Char(40)
+  engineVersion               String    @map("engine_version") @db.VarChar(64)
+  analysisStatus              String    @map("analysis_status") @db.VarChar(32)
+  sourceDigest                String    @map("source_digest") @db.Char(64)
+  snapshotJson                Json      @map("snapshot_json")
+  discoveredByIdentityUserId  String?   @map("discovered_by_identity_user_id") @db.Uuid
+  discoveredAt                DateTime  @default(now()) @map("discovered_at")
+  createdAt                   DateTime  @default(now()) @map("created_at")
+  updatedAt                   DateTime  @updatedAt @map("updated_at")
+
+  project           Project                 @relation(fields: [tenantId, organizationId, projectId], references: [tenantId, organizationId, id], onDelete: Restrict, map: "project_discovery_snapshots_project_fkey")
+  organization      Organization            @relation(fields: [organizationId], references: [id], onDelete: Restrict, map: "project_discovery_snapshots_org_fkey")
+  repositoryBinding ProjectGitHubRepository @relation(fields: [tenantId, organizationId, projectId, repositoryBindingId, githubRepositoryId], references: [tenantId, organizationId, projectId, id, githubRepositoryId], onDelete: Restrict, map: "project_discovery_snapshots_binding_fkey")
+  discoveredBy      IdentityUser?           @relation("DiscoverySnapshotActor", fields: [discoveredByIdentityUserId], references: [id], onDelete: Restrict, map: "project_discovery_snapshots_actor_fkey")
+
+  @@unique([tenantId, organizationId, projectId], map: "uq_project_discovery_snapshots_project")
+  @@index([organizationId, discoveredAt(sort: Desc)], map: "idx_project_discovery_snapshots_org_time")
+  @@index([repositoryBindingId], map: "idx_project_discovery_snapshots_binding")
+  @@map("project_discovery_snapshots")
 }

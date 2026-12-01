@@ -67,7 +67,7 @@ export function analyzeNodeExpressSource(files: SourceSnapshotFile[]): SourceObs
 
   const serviceName = findServiceName(entries) ?? "express-service";
   const routes = discoverRoutes(entries);
-  const health = routes.filter((route) => route.path === "/health" || route.path === "/healthz" || route.path === "/ready" || route.path === "/readyz");
+  const health = routes.filter((route) => /^\/(?:health|healthz|ready|readyz|live|livez)$/.test(route.path));
   const databaseEvidence = findLine(entries, /mongoose\.(?:connect|createConnection)\s*\(|new\s+PrismaClient\s*\(|new\s+Pool\s*\(/i, "Source initializes a database client.");
   const databaseStartupEvidence = findLine(entries, /await\s+connectDB\s*\(/, "Application waits for its database connection before starting the HTTP listener.");
   const healthCheckEvaluated = health.some((route) => {
@@ -228,6 +228,18 @@ function discoverRoutes(entries: Array<[string, string]>): SourceObservabilityAn
       const combined = normalizeRoute(`${mount?.prefix ?? ""}/${routePath}`);
       const evidence = lineEvidence(filePath, content, match.index ?? 0, `Express ${method} route is declared.`);
       output.push({ method, path: combined, evidence });
+    }
+    for (const match of content.matchAll(/\b(app|router)\.route\s*\(\s*["']([^"']+)["']\s*\)([\s\S]{0,400})/gi)) {
+      const routePath = match[2] as string;
+      const chain = match[3] ?? "";
+      if (routePath === "*" || routePath === "/*") continue;
+      const mount = routerFile ? mounts.find((item) => filePath.replace(/\.(?:js|cjs|mjs|ts)$/i, "").endsWith(item.fileSuffix)) : undefined;
+      const combined = normalizeRoute(`${mount?.prefix ?? ""}/${routePath}`);
+      for (const methodMatch of chain.matchAll(/\.(get|post|put|patch|delete|head|options)\s*\(/gi)) {
+        const method = (methodMatch[1] as string).toUpperCase();
+        const evidence = lineEvidence(filePath, content, match.index ?? 0, `Express ${method} route is declared.`);
+        output.push({ method, path: combined, evidence });
+      }
     }
   }
   const seen = new Set<string>();

@@ -50,7 +50,8 @@ const CANONICAL_MIGRATIONS = [
   "20261128150000_resource_lifecycle_archival",
   "20261129180000_organization_scoped_project_names",
   "20261201100000_phase_c_github_auth_sessions",
-  "20261201150000_phase_d_github_onboarding"
+  "20261201150000_phase_d_github_onboarding",
+  "20261202100000_phase_e_discovery_snapshots"
 ];
 
 async function seedTenant(prisma: PrismaClient): Promise<{ tenantId: string; projectId: string; scanId: string }> {

@@ -316,10 +316,16 @@ export function ProjectDetailPage() {
     )}
 
     <OrganizationGitHubBindingPanel projectId={projectId} readOnly={isArchived} onBindingChanged={() => setBindingRevision((rev) => rev + 1)} />
-    <GitHubRepositoryPanel projectId={projectId} currentUrl={project.repositoryUrl} canUpdate={canMutateProject}
-      onSaved={() => { void refreshProject(); }} />
     <ArchitectureDiscoveryPanel key={bindingRevision} projectId={projectId} existingExpectedModel={project.expectedModel} existingTargetConfig={project.targetConfig}
       canUpdate={canMutateProject} onSaved={() => { void refreshProject(); }} />
+    <details className="surface-panel mb-3">
+      <summary className="fw-semibold">Legacy repository URL &amp; manual telemetry settings</summary>
+      <p className="small text-muted mt-2 mb-3">
+        Use the primary Organization GitHub binding above for verified private/public repository access. The legacy repository URL field below is optional and does not verify installation access.
+      </p>
+      <GitHubRepositoryPanel projectId={projectId} currentUrl={project.repositoryUrl} canUpdate={canMutateProject}
+        onSaved={() => { void refreshProject(); }} />
+    </details>
     <RequirementEditor projectId={projectId} model={project.expectedModel} targetConfig={project.targetConfig}
       canUpdate={canMutateProject} onSaved={() => { void refreshProject(); }} />
     <SourceObservabilityPanel projectId={projectId} existingExpectedModel={project.expectedModel} canUpdate={canMutateProject}

@@ -50,7 +50,8 @@ const MIGRATIONS = [
   "20261128150000_resource_lifecycle_archival",
   "20261129180000_organization_scoped_project_names",
   "20261201100000_phase_c_github_auth_sessions",
-  "20261201150000_phase_d_github_onboarding"
+  "20261201150000_phase_d_github_onboarding",
+  "20261202100000_phase_e_discovery_snapshots"
 ] as const;
 
 // Known-valid seed values
@@ -81,7 +82,7 @@ function validateDatabaseUrl(value: string): URL {
   return url;
 }
 
-// Apply immediately at module load time — before any test body or connection.
+// Apply immediately at module load time â€” before any test body or connection.
 validateDatabaseUrl(DATABASE_URL);
 
 // ---------------------------------------------------------------------------
@@ -119,7 +120,7 @@ function extractSqlText(arg: unknown): string {
 // Migration integrity verification.
 // Resolves the migrations directory using __dirname injected by the CommonJS
 // module wrapper. The compiled output path is:
-//   dist/phase-08/test/integration/ → go up 4 levels → package root → prisma/migrations
+//   dist/phase-08/test/integration/ â†’ go up 4 levels â†’ package root â†’ prisma/migrations
 //   Level 1: dist/phase-08/test/
 //   Level 2: dist/phase-08/
 //   Level 3: dist/
@@ -172,7 +173,7 @@ function isSerializationFailure(error: unknown): boolean {
 // Transaction proxy.
 // Wraps a PrismaClient so that:
 //   - onTxStart(pid) fires once inside the transaction with the real backend PID.
-//   - onForUpdate(pid) fires (and may await) immediately after SELECT … FOR UPDATE.
+//   - onForUpdate(pid) fires (and may await) immediately after SELECT â€¦ FOR UPDATE.
 // No production code is modified.
 // ---------------------------------------------------------------------------
 function instrumentTransactionClient(
@@ -224,7 +225,7 @@ function instrumentTransactionClient(
 }
 
 // ---------------------------------------------------------------------------
-// Fixture helpers — identical conventions to remediation-claim.test.ts.
+// Fixture helpers â€” identical conventions to remediation-claim.test.ts.
 // ---------------------------------------------------------------------------
 interface FixtureScope {
   tenantId: string;
@@ -410,7 +411,7 @@ async function createRecoveryLeaseFixture(prisma: PrismaClient): Promise<Fixture
     `;
 
     // Execution row: status=manual_review_required, reconciliation_status=required,
-    // no recovery lease columns set → eligible for claimSystemRecoveryLease().
+    // no recovery lease columns set â†’ eligible for claimSystemRecoveryLease().
     // Uses 'commit' stage (valid per ck_remediation_executions_stage).
     // Includes all composite FK columns (binding, installation, repository).
     // ck_remediation_executions_verified_state requires manual_review_at IS NOT NULL
@@ -477,7 +478,7 @@ test(
 
     // ---------------------------------------------------------------------------
     // Bounded lock-acquired signal.
-    // If Client A never reaches SELECT … FOR UPDATE within 10 seconds, the test
+    // If Client A never reaches SELECT â€¦ FOR UPDATE within 10 seconds, the test
     // fails with an explicit diagnostic rather than hanging indefinitely.
     // ---------------------------------------------------------------------------
     let notifyLockAcquired!: () => void;
@@ -567,7 +568,7 @@ test(
 
       // -----------------------------------------------------------------------
       // 5. Instrument Client A: captures its own in-transaction PID and pauses
-      //    after SELECT … FOR UPDATE so Client B can be observed blocking on it.
+      //    after SELECT â€¦ FOR UPDATE so Client B can be observed blocking on it.
       // -----------------------------------------------------------------------
       const instrumentedA = instrumentTransactionClient(clients[0]!, {
         onTxStart(pid) { txPidA = pid; },
@@ -587,7 +588,7 @@ test(
       const monitorClient = clients[2]!;
 
       // -----------------------------------------------------------------------
-      // SCENARIO 1: Concurrent claim — exactly one transaction wins.
+      // SCENARIO 1: Concurrent claim â€” exactly one transaction wins.
       // -----------------------------------------------------------------------
 
       // Start Client A. It will pause inside its transaction after FOR UPDATE.
@@ -646,7 +647,7 @@ test(
       assert.notEqual(txPidA, txPidB,
         "Client A and Client B must operate on distinct PostgreSQL backend processes");
 
-      // Release Client A — it commits and returns a lease.
+      // Release Client A â€” it commits and returns a lease.
       releaseGateA();
 
       const [claimA, claimB] = await Promise.allSettled([claimPromiseA, claimPromiseB]);
@@ -835,8 +836,8 @@ test(
 
     } finally {
       // -----------------------------------------------------------------------
-      // Unconditional cleanup — in this exact order:
-      //   1. Release gate A (idempotent — safe to call even if already released).
+      // Unconditional cleanup â€” in this exact order:
+      //   1. Release gate A (idempotent â€” safe to call even if already released).
       //   2. Clear all bounded timers.
       //   3. Give pending claim promises a bounded window to settle.
       //   4. Disconnect all three clients.

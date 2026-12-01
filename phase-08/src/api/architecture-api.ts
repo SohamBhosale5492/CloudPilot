@@ -313,11 +313,12 @@ export class ArchitectureApiRoutes implements AuthenticatedRouteExtension {
 
   private async ensureProjectAuthorized(
     context: AuthenticatedRouteContext,
-    projectId: string
+    projectId: string,
+    permission: "project:read" | "project:update" = "project:update"
   ): Promise<{ ok: true; auditContext?: ArchitectureAuditContext } | { ok: false }> {
     if (this.workspaceAuth) {
       try {
-        const access = await this.workspaceAuth.authorizeProject(context.identity, projectId, "project:update");
+        const access = await this.workspaceAuth.authorizeProject(context.identity, projectId, permission);
         return { ok: true, auditContext: { organizationId: access.organizationId, identityUserId: access.identityUserId } };
       } catch (error) {
         if (error instanceof WorkspaceAuthorizationError) {
@@ -413,6 +414,41 @@ export class ArchitectureApiRoutes implements AuthenticatedRouteExtension {
       return true;
     }
 
+    const githubDiscoveryGetId = routeProjectId(context.pathname, "github-onboarding/discovery");
+    if (githubDiscoveryGetId !== null && context.method === "GET") {
+      if (!hasRoutePermission(context.identity, "project:read", Boolean(this.workspaceAuth))) {
+        context.sendJson(403, { error: "Forbidden: insufficient permissions." }); return true;
+      }
+      const auth = await this.ensureProjectAuthorized(context, githubDiscoveryGetId, "project:read");
+      if (!auth.ok) return true;
+      if (!this.githubOnboarding || typeof this.githubOnboarding.getLatestDiscovery !== "function") {
+        context.sendJson(200, {
+          snapshot: null,
+          discoveredAt: null,
+          freshness: { state: "not_analyzed", reason: "No repository discovery snapshot is available." }
+        });
+        return true;
+      }
+      try {
+        const checkFreshness = context.url.searchParams.get("checkFreshness") === "true";
+        const latest = await this.githubOnboarding.getLatestDiscovery({
+          tenantId: context.identity.tenantId,
+          projectId: githubDiscoveryGetId,
+          actorSubject: context.identity.userId,
+          ...(context.identity.issuer ? { actorIssuer: context.identity.issuer } : {}),
+          checkFreshness
+        });
+        context.sendJson(200, latest);
+      } catch (error) {
+        if (error instanceof GitHubOnboardingError) {
+          context.sendJson(error.statusCode, { error: error.message }); return true;
+        }
+        context.sendJson(500, { error: "Could not load repository discovery status. Please try again." });
+        return true;
+      }
+      return true;
+    }
+
     const githubOnboardingId = routeProjectId(context.pathname, "github-onboarding/discover");
     if (githubOnboardingId !== null && context.method === "POST") {
       if (!hasRoutePermission(context.identity, "project:update", Boolean(this.workspaceAuth))) {
@@ -436,7 +472,8 @@ export class ArchitectureApiRoutes implements AuthenticatedRouteExtension {
         if (error instanceof GitHubOnboardingError) {
           context.sendJson(error.statusCode, { error: error.message }); return true;
         }
-        throw error;
+        context.sendJson(500, { error: "Repository discovery failed due to an internal server error. Please try again." });
+        return true;
       }
       return true;
     }

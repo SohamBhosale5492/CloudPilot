@@ -2,7 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ArchitectureDiscoveryPanel } from "./ArchitectureDiscoveryPanel";
 
-const { api } = vi.hoisted(() => ({ api: { discoverProjectArchitecture: vi.fn(), discoverProjectFromGitHub: vi.fn(), saveProjectExpectedModel: vi.fn(), mergeProjectExpectedModel: vi.fn(), saveProjectTargetConfig: vi.fn() } }));
+const { api } = vi.hoisted(() => ({ api: { getLatestProjectDiscovery: vi.fn(), discoverProjectArchitecture: vi.fn(), discoverProjectFromGitHub: vi.fn(), saveProjectExpectedModel: vi.fn(), mergeProjectExpectedModel: vi.fn(), saveProjectTargetConfig: vi.fn() } }));
 vi.mock("../api/ApiProvider", () => ({ useApi: () => api }));
 
 const found = {
@@ -24,6 +24,11 @@ function manifestFile(name: string, text: string): File {
 describe("ArchitectureDiscoveryPanel", () => {
   afterEach(cleanup);
   beforeEach(() => {
+    api.getLatestProjectDiscovery.mockReset().mockResolvedValue({
+      snapshot: null,
+      discoveredAt: null,
+      freshness: { state: "not_analyzed", reason: "No repository discovery yet." }
+    });
     api.discoverProjectArchitecture.mockResolvedValue(found);
     api.discoverProjectFromGitHub.mockReset();
     api.saveProjectExpectedModel.mockResolvedValue(undefined);
@@ -46,15 +51,15 @@ describe("ArchitectureDiscoveryPanel", () => {
     expect(api.saveProjectExpectedModel).not.toHaveBeenCalled();
 
     fireEvent.click(screen.getByRole("button", { name: "Start with empty model draft (destructive reset)" }));
-    const editor = screen.getByLabelText("Review and edit expected model JSON");
+    const editor = screen.getByLabelText("Expected model draft (explicit confirmation required)");
     expect(JSON.parse((editor as HTMLTextAreaElement).value).requirements).toEqual([]);
-    expect(screen.getByRole("button", { name: "Save reviewed expected model" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Confirm and save expected model" })).toBeDisabled();
 
     fireEvent.change(editor, { target: { value: JSON.stringify({
       schemaVersion: "cloudpilot.expected-observability.v1", serviceId: "compose:api",
       requirements: [{ id: "requests", signal: "metric", metricName: "http_requests_total", dimensions: ["route"] }]
     }) } });
-    fireEvent.click(screen.getByRole("button", { name: "Save reviewed expected model" }));
+    fireEvent.click(screen.getByRole("button", { name: "Confirm and save expected model" }));
     await waitFor(() => expect(api.saveProjectExpectedModel).toHaveBeenCalledTimes(1));
     expect(api.saveProjectExpectedModel).toHaveBeenCalledWith("p1", expect.objectContaining({ serviceId: "compose:api" }));
     expect(onSaved).toHaveBeenCalledTimes(1);
@@ -71,11 +76,11 @@ describe("ArchitectureDiscoveryPanel", () => {
     expect(screen.getByLabelText("Metric name from service configuration")).toBeInTheDocument();
     fireEvent.change(screen.getByLabelText("Metric name from service configuration"), { target: { value: "http_requests_total" } });
     fireEvent.click(screen.getByRole("button", { name: "Add selected recommendations to model draft" }));
-    const draft = JSON.parse((screen.getByLabelText("Review and edit expected model JSON") as HTMLTextAreaElement).value);
+    const draft = JSON.parse((screen.getByLabelText("Expected model draft (explicit confirmation required)") as HTMLTextAreaElement).value);
     expect(draft.requirements[0]).toEqual(existing.requirements[0]);
     expect(draft.requirements[1].metricName).toBe("http_requests_total");
     expect(api.saveProjectExpectedModel).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole("button", { name: "Save reviewed expected model" }));
+    fireEvent.click(screen.getByRole("button", { name: "Confirm and save expected model" }));
     await waitFor(() => expect(api.mergeProjectExpectedModel).toHaveBeenCalledWith("p1", existing, expect.objectContaining({ requirements: expect.arrayContaining(existing.requirements) })));
     expect(existing.serviceId).toBe("old");
   });
@@ -147,10 +152,10 @@ describe("ArchitectureDiscoveryPanel", () => {
     fireEvent.click(screen.getByRole("button", { name: "Discover from connected GitHub repository" }));
 
     expect(await screen.findByText(/octo\/demo/)).toBeInTheDocument();
-    expect(screen.getByRole("heading", { name: "Discovered facts" })).toBeInTheDocument();
+    expect(screen.getByText(/Source evidence & diagnostics/)).toBeInTheDocument();
     expect(screen.getByText(/api: store_orders_placed_total/)).toBeInTheDocument();
-    expect(screen.getByRole("heading", { name: "Inputs needing human confirmation" })).toBeInTheDocument();
-    expect(screen.queryByLabelText("Review and edit expected model JSON")).not.toBeInTheDocument();
+    expect(screen.getByText(/Advanced telemetry & target settings/)).toBeInTheDocument();
+    expect(screen.queryByLabelText("Expected model draft (explicit confirmation required)")).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Confirm selected requirements" }));
     await waitFor(() => expect(api.saveProjectExpectedModel).toHaveBeenCalledWith("p1", {
@@ -163,5 +168,236 @@ describe("ArchitectureDiscoveryPanel", () => {
       logServiceLabel: "service"
     }));
     expect(onSaved).toHaveBeenCalledTimes(1);
+  });
+
+  it("restores persisted discovery snapshot on mount with architecture diagram, service cards, ports, and freshness", async () => {
+    api.getLatestProjectDiscovery.mockResolvedValue({
+      discoveredAt: "2026-12-01T19:00:00Z",
+      freshness: { state: "up_to_date", reason: "Analyzed main at 9230f16.", latestCommitSha: "9230f16000000000000000000000000000000000" },
+      snapshot: {
+        engineVersion: "cloudpilot.discovery.v2",
+        status: "success",
+        sourceDigest: "a".repeat(64),
+        discoveredAt: "2026-12-01T19:00:00Z",
+        freshness: { state: "up_to_date", reason: "Analyzed main at 9230f16." },
+        repository: {
+          owner: "Bhosalesoham675",
+          name: "cloudpilot-onboarding-test",
+          private: true,
+          branch: "main",
+          defaultBranch: "main",
+          commitSha: "9230f16000000000000000000000000000000000",
+          githubRepositoryId: "1479593594"
+        },
+        technologies: {
+          languages: ["JavaScript"],
+          runtimes: ["Node.js"],
+          frameworks: ["Express"],
+          packageManagers: ["npm"],
+          deploymentTypes: ["Docker Compose"],
+          entryPoints: ["server.js"],
+          manifests: ["docker-compose.yml", "package.json"],
+          fullSourceAnalysisSupported: true,
+          unsupportedEcosystemNotes: [],
+          evidence: []
+        },
+        services: [{
+          id: "compose:service:product-service",
+          name: "product-service",
+          role: "application",
+          workloadType: "compose-service",
+          deploymentType: "Docker Compose",
+          languages: ["JavaScript"],
+          runtimes: ["Node.js"],
+          frameworks: ["Express"],
+          ports: ["127.0.0.1:8080:8080"],
+          portBindings: [{ raw: "127.0.0.1:8080:8080", hostIp: "127.0.0.1", publishedPort: 8080, targetPort: 8080, protocol: "tcp" }],
+          dependencies: [],
+          endpoints: [
+            { method: "GET", path: "/health", kind: "health", evidence: { path: "server.js", line: 10, claim: "Express GET route" } },
+            { method: "GET", path: "/ready", kind: "readiness", evidence: { path: "server.js", line: 14, claim: "Express GET route" } }
+          ],
+          observabilityAssessment: {
+            health: { status: "source_detected", summary: "Detected /health and /ready.", prerequisites: [], evidence: [] },
+            metrics: { status: "setup_recommended", summary: "No metric instrumentation.", prerequisites: ["Install prom-client"], evidence: [] },
+            logs: { status: "setup_recommended", summary: "No structured logging.", prerequisites: ["Add pino"], evidence: [] },
+            traces: { status: "setup_recommended", summary: "No OTel tracing.", prerequisites: ["Add OTel SDK"], evidence: [] },
+            alerts: { status: "needs_confirmation", summary: "No alert rules.", prerequisites: [], evidence: [] }
+          },
+          source: { file: "docker-compose.yml", format: "docker-compose" }
+        }],
+        architecture: found,
+        sourceAnalysis: {
+          status: "partial", sourceDigest: "a".repeat(64), serviceName: "product-service", routes: [],
+          expectedModel: { schemaVersion: "cloudpilot.expected-observability.v1", serviceId: "product-service", requirements: [] },
+          metricConfigs: {}, evidenceByRequirement: {}, findings: [], diagnostics: []
+        },
+        facts: [{ id: "f-xss", category: "service", summary: "<script>alert(1)</script> product-service", evidence: [] }],
+        recommendations: [{
+          id: "rec-metrics",
+          signal: "metric",
+          serviceName: "product-service",
+          title: "product-service: HTTP request count (http_requests_total)",
+          rationale: "Setup required before scan.",
+          confidence: "needs_input",
+          selectedByDefault: false,
+          instrumentationRequired: true,
+          prerequisites: ["Install prom-client"],
+          requirement: { id: "rec-metrics", signal: "metric", metricName: "http_requests_total", dimensions: ["service", "method", "route"] },
+          evidence: [],
+          humanInputsNeeded: ["Instrument metric"]
+        }],
+        sourceEvidence: [],
+        suggestedTargetConfig: { metricConfigs: {} },
+        humanInputs: [],
+        diagnostics: []
+      }
+    });
+
+    const { container } = render(<ArchitectureDiscoveryPanel projectId="p1" existingExpectedModel={null} canUpdate onSaved={() => undefined} />);
+
+    expect(await screen.findByText(/Bhosalesoham675\/cloudpilot-onboarding-test/)).toBeInTheDocument();
+    expect(screen.getByText("Up to date")).toBeInTheDocument();
+    expect(screen.getByText("Private")).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Architecture diagram" })).toBeInTheDocument();
+    expect(screen.getAllByText(/127\.0\.0\.1:8080 → 8080\/tcp/).length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText("Setup required")).toBeInTheDocument();
+    expect(screen.getAllByText("JavaScript").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText("Express").length).toBeGreaterThanOrEqual(1);
+    // Untrusted source text is rendered safely as text, never injected as executable script elements
+    expect(container.querySelector("script")).toBeNull();
+  });
+
+  it("expands >8 service endpoints and defaults semantic duplicates to unchecked while preserving existing requirements", async () => {
+    const elevenEndpoints: Array<{ method: string; path: string; kind: "health" | "readiness" | "liveness" | "metrics" | "api"; evidence: { path: string; line: number; claim: string } }> = Array.from({ length: 10 }, (_, idx) => ({
+      method: "GET",
+      path: `/api/route-${idx + 1}`,
+      kind: "api" as const,
+      evidence: { path: "api-gateway/server.js", line: idx + 1, claim: "route" }
+    }));
+    elevenEndpoints.push({
+      method: "GET",
+      path: "/ready",
+      kind: "readiness" as const,
+      evidence: { path: "api-gateway/server.js", line: 20, claim: "readiness" }
+    });
+
+    api.getLatestProjectDiscovery.mockResolvedValue({
+      discoveredAt: "2026-12-01T19:00:00Z",
+      freshness: { state: "up_to_date", reason: "Analyzed main" },
+      snapshot: {
+        engineVersion: "cloudpilot.discovery.v2",
+        status: "success",
+        sourceDigest: "d".repeat(64),
+        repository: { owner: "SohamBhosale5492", name: "cloudpilot-demo-store", private: false, branch: "main", defaultBranch: "main", commitSha: "a".repeat(40), githubRepositoryId: "1" },
+        technologies: { languages: ["JavaScript"], runtimes: ["Node.js"], frameworks: ["Express"], packageManagers: ["npm"], deploymentTypes: ["Docker Compose"], entryPoints: [], manifests: ["docker-compose.yml"], fullSourceAnalysisSupported: true, unsupportedEcosystemNotes: [], evidence: [] },
+        services: [{
+          id: "compose:docker-compose.yml:api-gateway",
+          name: "api-gateway",
+          role: "application",
+          workloadType: "compose-service",
+          deploymentType: "Docker Compose",
+          languages: ["JavaScript"],
+          runtimes: ["Node.js"],
+          frameworks: ["Express"],
+          ports: ["127.0.0.1:4000:4000"],
+          portBindings: [{ raw: "127.0.0.1:4000:4000", hostIp: "127.0.0.1", publishedPort: 4000, targetPort: 4000, protocol: "tcp" }],
+          dependencies: [],
+          endpoints: elevenEndpoints,
+          observabilityAssessment: {
+            health: { status: "source_detected", summary: "ok", prerequisites: [], evidence: [] },
+            metrics: { status: "instrumentation_declared", summary: "ok", prerequisites: [], evidence: [] },
+            logs: { status: "instrumentation_declared", summary: "ok", prerequisites: [], evidence: [] },
+            traces: { status: "instrumentation_declared", summary: "ok", prerequisites: [], evidence: [] },
+            alerts: { status: "needs_confirmation", summary: "none", prerequisites: [], evidence: [] }
+          },
+          source: { file: "docker-compose.yml", format: "docker-compose" }
+        }],
+        architecture: { status: "success", model: { schemaVersion: "cloudpilot.architecture.v1", services: [], resources: [] }, diagnostics: [] },
+        sourceAnalysis: { status: "complete", serviceName: "api-gateway", sourceDigest: "d".repeat(64), routes: [], expectedModel: { schemaVersion: "cloudpilot.expected-observability.v1", serviceId: "api-gateway", requirements: [] }, metricConfigs: {}, evidenceByRequirement: {}, findings: [], diagnostics: [] },
+        facts: [],
+        recommendations: [{
+          id: "rec-gw-req",
+          signal: "metric",
+          serviceName: "api-gateway",
+          title: "api-gateway: store_http_requests_total (GET /api/products)",
+          rationale: "Detected metric.",
+          confidence: "high",
+          selectedByDefault: true,
+          requirement: { id: "store-http-requests-total", signal: "metric", metricName: "store_http_requests_total", dimensions: ["service", "method", "route", "status_code"] },
+          metricConfig: { serviceName: "api-gateway", route: "/api/products", method: "GET", minimumCount: 1, maxEvidenceAgeMs: 60000 },
+          evidence: [],
+          humanInputsNeeded: []
+        }, {
+          id: "rec-order-req",
+          signal: "metric",
+          serviceName: "order-service",
+          title: "order-service: store_http_requests_total (POST /orders)",
+          rationale: "Distinct service and route.",
+          confidence: "high",
+          selectedByDefault: true,
+          requirement: { id: "store-http-requests-total-order", signal: "metric", metricName: "store_http_requests_total", dimensions: ["service", "method", "route", "status_code"] },
+          metricConfig: { serviceName: "order-service", route: "/orders", method: "POST", minimumCount: 1, maxEvidenceAgeMs: 60000 },
+          evidence: [],
+          humanInputsNeeded: []
+        }],
+        sourceEvidence: [],
+        suggestedTargetConfig: { metricConfigs: {} },
+        humanInputs: [],
+        diagnostics: []
+      }
+    });
+
+    const existingExpectedModel = {
+      schemaVersion: "cloudpilot.expected-observability.v1",
+      serviceId: "cloudpilot-demo-store",
+      requirements: [{ id: "gateway-request-metric", signal: "metric", metricName: "store_http_requests_total", dimensions: ["service", "method", "route", "status_code"] }]
+    };
+    const existingTarget = {
+      metricConfigs: {
+        "gateway-request-metric": { serviceName: "api-gateway", route: "/api/products", method: "GET", minimumCount: 1, maxEvidenceAgeMs: 60000 }
+      }
+    };
+
+    render(<ArchitectureDiscoveryPanel projectId="p1" existingExpectedModel={existingExpectedModel} existingTargetConfig={existingTarget} canUpdate onSaved={() => undefined} />);
+
+    expect(await screen.findByText(/Show all 11 endpoints/)).toBeInTheDocument();
+    expect(screen.queryByText("GET /ready")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Show all 11 endpoints" }));
+    expect(screen.getByText("GET /ready")).toBeInTheDocument();
+
+    expect(screen.getAllByText("Already covered (gateway-request-metric)")).toHaveLength(1);
+    const checkboxes = screen.getAllByRole("checkbox");
+    expect(checkboxes[0]).not.toBeChecked();
+    expect(checkboxes[1]).toBeChecked();
+  });
+
+  it("renders a clean empty-state card without an error alert for unsupported README-only repositories", async () => {
+    api.getLatestProjectDiscovery.mockResolvedValue({
+      discoveredAt: "2026-12-01T19:30:00Z",
+      freshness: { state: "up_to_date", reason: "Analyzed main" },
+      snapshot: {
+        engineVersion: "cloudpilot.discovery.v2",
+        status: "unsupported",
+        sourceDigest: "c".repeat(64),
+        repository: { owner: "cloudpilot-testing-org", name: "organization-test-app", private: true, branch: "main", defaultBranch: "main", commitSha: "b".repeat(40), githubRepositoryId: "1479740664" },
+        technologies: { languages: [], runtimes: [], frameworks: [], packageManagers: [], deploymentTypes: [], entryPoints: [], manifests: [], fullSourceAnalysisSupported: false, unsupportedEcosystemNotes: [], evidence: [] },
+        services: [],
+        architecture: { status: "empty", model: { schemaVersion: "cloudpilot.architecture.v1", services: [], resources: [] }, diagnostics: [] },
+        sourceAnalysis: { status: "unsupported", sourceDigest: "c".repeat(64), routes: [], expectedModel: { schemaVersion: "cloudpilot.expected-observability.v1", serviceId: "cloudpilot-service", requirements: [] }, metricConfigs: {}, evidenceByRequirement: {}, findings: [], diagnostics: [] },
+        facts: [],
+        recommendations: [],
+        sourceEvidence: [],
+        suggestedTargetConfig: { metricConfigs: {} },
+        humanInputs: [],
+        diagnostics: ["No supported application services or architecture manifests were discovered in this repository."]
+      }
+    });
+
+    render(<ArchitectureDiscoveryPanel projectId="p1" existingExpectedModel={null} canUpdate onSaved={() => undefined} />);
+
+    expect(await screen.findByText("Repository analyzed — no supported application services detected.")).toBeInTheDocument();
+    expect(screen.getAllByText(/cloudpilot-testing-org\/organization-test-app/).length).toBeGreaterThanOrEqual(1);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 });

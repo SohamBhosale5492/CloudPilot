@@ -195,9 +195,17 @@ export class CloudPilotApi {
       `/api/v1/projects/${encodeURIComponent(projectId)}/architecture-discovery`, { files }
     )).data;
   }
+  async getLatestProjectDiscovery(projectId: string, options?: { checkFreshness?: boolean }): Promise<import("../types/architecture").PersistedDiscoveryResponse> {
+    const qs = options?.checkFreshness ? "?checkFreshness=true" : "";
+    return (await this.client.get<import("../types/architecture").PersistedDiscoveryResponse>(
+      `/api/v1/projects/${encodeURIComponent(projectId)}/github-onboarding/discovery${qs}`,
+      options?.checkFreshness ? { timeout: 25_000 } : undefined
+    )).data;
+  }
   async discoverProjectFromGitHub(projectId: string): Promise<GitHubOnboardingDiscoveryResult> {
     return (await this.client.post<GitHubOnboardingDiscoveryResult>(
-      `/api/v1/projects/${encodeURIComponent(projectId)}/github-onboarding/discover`, {}
+      `/api/v1/projects/${encodeURIComponent(projectId)}/github-onboarding/discover`, {},
+      { timeout: 45_000 }
     )).data;
   }
   async analyzeProjectSource(projectId: string, files: Array<{ path: string; content: string }>): Promise<SourceObservabilityAnalysis> {

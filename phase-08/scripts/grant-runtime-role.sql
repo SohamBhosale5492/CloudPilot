@@ -45,7 +45,7 @@ REVOKE ALL PRIVILEGES ON TABLE
   public.audit_events, public.remediations, public.identity_users, public.external_identities,
   public.organizations, public.organization_members, public.organization_audit_events,
   public.project_organization_adoptions, public.organization_github_installations,
-  public.project_github_repositories, public.remediation_executions,
+  public.project_github_repositories, public.project_discovery_snapshots, public.remediation_executions,
   public.remediation_execution_events, public.github_connect_intents,
   public.github_webhook_deliveries, public.oauth_auth_states, public.auth_sessions
 FROM cloudpilot_runtime;
@@ -61,6 +61,7 @@ GRANT SELECT ON TABLE
   public.identity_users, public.external_identities, public.organizations,
   public.organization_members, public.project_organization_adoptions,
   public.organization_github_installations, public.project_github_repositories,
+  public.project_discovery_snapshots,
   public.remediation_executions, public.remediation_execution_events,
   public.github_connect_intents, public.oauth_auth_states, public.auth_sessions
 TO cloudpilot_runtime;
@@ -70,7 +71,8 @@ GRANT INSERT ON TABLE
   public.identity_users, public.external_identities, public.organizations,
   public.organization_members, public.organization_audit_events,
   public.project_organization_adoptions, public.organization_github_installations,
-  public.project_github_repositories, public.remediation_executions,
+  public.project_github_repositories, public.project_discovery_snapshots,
+  public.remediation_executions,
   public.remediation_execution_events, public.github_connect_intents,
   public.oauth_auth_states, public.auth_sessions
 TO cloudpilot_runtime;
@@ -101,6 +103,10 @@ GRANT UPDATE (last_seen_at, revoked_at) ON public.auth_sessions TO cloudpilot_ru
 GRANT UPDATE (status, approved_by_identity_user_id, approved_at, rejected_at, revoked_at, updated_at)
   ON public.project_organization_adoptions TO cloudpilot_runtime;
 GRANT UPDATE (status, disconnected_at, selected_branch, default_branch, updated_at) ON public.project_github_repositories TO cloudpilot_runtime;
+GRANT UPDATE (repository_binding_id, github_repository_id, owner_login, repository_name, repository_private,
+  selected_branch, default_branch, commit_sha, engine_version, analysis_status, source_digest,
+  snapshot_json, discovered_by_identity_user_id, discovered_at, updated_at)
+  ON public.project_discovery_snapshots TO cloudpilot_runtime;
 GRANT UPDATE (consumed_at, status, requested_at) ON public.github_connect_intents TO cloudpilot_runtime;
 GRANT UPDATE (status, stage, attempt_number, version, lease_owner, lease_token_hash, lease_expires_at,
   commit_sha, branch_name, branch_verified_at, pull_request_number, pull_request_url,
@@ -122,7 +128,7 @@ REVOKE DELETE, TRUNCATE ON TABLE
   public.identity_users, public.external_identities, public.organizations,
   public.organization_members, public.organization_audit_events,
   public.project_organization_adoptions, public.organization_github_installations,
-  public.project_github_repositories, public.remediation_executions,
+  public.project_github_repositories, public.project_discovery_snapshots, public.remediation_executions,
   public.remediation_execution_events, public.github_connect_intents,
   public.github_webhook_deliveries, public.oauth_auth_states, public.auth_sessions
 FROM cloudpilot_runtime;

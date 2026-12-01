@@ -368,7 +368,7 @@ function discoverCompose(
         workloadType: "compose-service",
         image: stringOrUndefined(serviceValue.image),
         buildContext: composeBuildContext(serviceValue.build),
-        ports: stringArray(serviceValue.ports),
+        ports: composePorts(serviceValue.ports),
         dependencies: composeDependencies(serviceValue.depends_on),
         source
       });
@@ -601,6 +601,29 @@ function kubernetesServicePorts(document: Record<string, unknown>): string[] {
     .filter(isObject)
     .map((port) => stringOrUndefined(port.port))
     .filter((port): port is string => port !== undefined);
+}
+
+function composePorts(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const out: string[] = [];
+  for (const item of value) {
+    if (typeof item === "string" || typeof item === "number") {
+      const text = String(item).trim();
+      if (text) out.push(text);
+      continue;
+    }
+    if (isObject(item)) {
+      const target = stringOrUndefined(item.target);
+      const published = stringOrUndefined(item.published);
+      const hostIp = stringOrUndefined(item.host_ip);
+      const protocol = stringOrUndefined(item.protocol);
+      if (target) {
+        const base = published ? (hostIp ? `${hostIp}:${published}:${target}` : `${published}:${target}`) : target;
+        out.push(protocol && protocol.toLowerCase() !== "tcp" ? `${base}/${protocol.toLowerCase()}` : base);
+      }
+    }
+  }
+  return out;
 }
 
 function stringArray(value: unknown): string[] {

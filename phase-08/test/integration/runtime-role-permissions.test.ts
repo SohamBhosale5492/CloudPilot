@@ -13,7 +13,7 @@ const migrationUrlValue = process.env.CLOUDPILOT_MIGRATION_ROLE_TEST_DATABASE_UR
 const runtimeAcceptanceEnabled = process.env.CLOUDPILOT_RUN_RUNTIME_ROLE_ACCEPTANCE === "true";
 const EXPECTED_DB = "cloudpilot_runtime_role_test";
 const EXPECTED_HOST_PORT = "56440";
-const EXPECTED_MIGRATIONS = 23;
+const EXPECTED_MIGRATIONS = 24;
 
 function validatedTarget(value: string | undefined, role: "cloudpilot_runtime" | "cloudpilot_migrator"): URL {
   const variable = role === "cloudpilot_runtime" ? "CLOUDPILOT_RUNTIME_ROLE_TEST_DATABASE_URL" : "CLOUDPILOT_MIGRATION_ROLE_TEST_DATABASE_URL";
