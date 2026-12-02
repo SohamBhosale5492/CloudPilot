@@ -41,6 +41,12 @@ After reviewing the approved queue and the exact artifact, activate the deployme
 
 For emergency disablement, run `Disable-ScheduledTask -TaskName 'CloudPilot-Remediation-Worker'` and `& "$phaseRoot\scripts\supervise-remediation-worker.ps1" -Mode Stop`; wait for `-Mode Status` to report `supervisor_running=False`. This removes persistent enablement and requests a graceful drain without modifying approvals or the database. Resume only after operator review with the one-time activation commands above. The supervisor restarts a crashed child with backoff but stops after five exits in ten minutes; the Scheduled Task adds bounded supervisor restarts. Durable leases and manual review govern uncertain mutations. A Windows logon task starts when its account logs in, not before; use an approved service supervisor if unattended pre-login operation is required.
 
+## Runtime setup acceptance status
+
+Direct runtime connections support policy-approved telemetry targets. The onboarding application's two health requirements were verified by scan `0a2fb1c5-1e9f-415a-85da-f0782fea8753`. The private connector is experimental and unavailable: enrollment, credential issuance and connector polling are blocked until credential expiration, secure persistence and isolated security acceptance are complete. Existing connector-mode scans return incomplete evidence; switch to direct mode to use approved direct endpoints. Revocation remains available.
+
+The generated monitoring bundle is configuration guidance; generating it neither deploys monitoring services nor instruments an application. Component validation and isolated deployment remain to be verified.
+
 ## Authoritative Prisma schema and migration operations
 
 `phase-08/prisma/schema.prisma` is the authoritative schema for the composed application. `phase-08/prisma/migrations/` is its sole supported migration history. The older Phase 06 and Phase 07 schema/migration directories remain unchanged as historical compatibility references; preserving their exact SQL preserves checksums needed to reconcile databases that applied those historical migrations. Their package scripts do not deploy those partial histories.

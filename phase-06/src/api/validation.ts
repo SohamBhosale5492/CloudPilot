@@ -31,6 +31,7 @@ export interface MetricTargetConfig {
 export interface ProjectTargetConfig {
   prometheusBaseUrl?: string;
   healthBaseUrl?: string;
+  serviceHealthUrls?: Record<string, string>;
   traceBackendUrl?: string;
   logBackendUrl?: string;
   logServiceLabel?: string;
@@ -38,7 +39,7 @@ export interface ProjectTargetConfig {
   metricConfigs?: Record<string, MetricTargetConfig>;
 }
 
-const TARGET_CONFIG_KEYS = new Set(["prometheusBaseUrl", "healthBaseUrl", "traceBackendUrl", "logBackendUrl", "logServiceLabel", "alertBackendUrl", "metricConfigs"]);
+const TARGET_CONFIG_KEYS = new Set(["prometheusBaseUrl", "healthBaseUrl", "serviceHealthUrls", "traceBackendUrl", "logBackendUrl", "logServiceLabel", "alertBackendUrl", "metricConfigs"]);
 const LOKI_LABEL_PATTERN = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
 const HTTP_METHODS = new Set(["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]);
 
@@ -101,6 +102,28 @@ export function validateProjectTargetConfig(
       };
     }
     result.metricConfigs = metricConfigs;
+  }
+
+  if (value.serviceHealthUrls !== undefined) {
+    if (!isRecord(value.serviceHealthUrls)) {
+      return { valid: false, error: "targetConfig.serviceHealthUrls must be an object keyed by service name." };
+    }
+    const serviceHealthUrls: Record<string, string> = {};
+    for (const [serviceName, rawUrl] of Object.entries(value.serviceHealthUrls)) {
+      const trimmedSvc = serviceName.trim();
+      if (!trimmedSvc || trimmedSvc.length > 100 || typeof rawUrl !== "string") {
+        return { valid: false, error: "Each serviceHealthUrls entry must have a valid service name and URL string." };
+      }
+      const validated = validateTelemetryUrl(rawUrl, policy, {
+        rejectCredentials: true,
+        rejectSensitiveQueryParams: true
+      });
+      if (!validated.valid || !validated.sanitizedUrl) {
+        return { valid: false, error: `Invalid targetConfig.serviceHealthUrls.${trimmedSvc}: ${validated.reason ?? "invalid URL"}.` };
+      }
+      serviceHealthUrls[trimmedSvc] = validated.sanitizedUrl;
+    }
+    result.serviceHealthUrls = serviceHealthUrls;
   }
   return { valid: true, data: result };
 }

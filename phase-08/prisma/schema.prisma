@@ -63,6 +63,9 @@ model Project {
   organizationEvents       OrganizationAuditEvent[]      @relation("OrganizationAuditProject")
   githubRepositoryBindings ProjectGitHubRepository[]
   discoverySnapshot        ProjectDiscoverySnapshot?
+  runtimeSetup             ProjectRuntimeSetup?
+  runtimeConnectors        RuntimeConnector[]
+  runtimeConnectorJobs     RuntimeConnectorJob[]
   remediationExecutions    RemediationExecution[]
 
   // Partial unique indexes uq_projects_org_name and uq_projects_legacy_tenant_name are SQL-managed.
@@ -273,6 +276,8 @@ model IdentityUser {
   rejectedRemediations Remediation[] @relation("RemediationRejector")
   invalidatedRemediations Remediation[] @relation("RemediationInvalidator")
   discoverySnapshots    ProjectDiscoverySnapshot[] @relation("DiscoverySnapshotActor")
+  runtimeSetups         ProjectRuntimeSetup[]      @relation("RuntimeSetupActor")
+  runtimeConnectors     RuntimeConnector[]         @relation("RuntimeConnectorCreator")
 
   @@index([status, createdAt(sort: Desc)], map: "idx_identity_users_status_created")
   @@map("identity_users")
@@ -317,6 +322,8 @@ model Organization {
   scans             Scan[]
   findings          Finding[]
   discoverySnapshots ProjectDiscoverySnapshot[]
+  runtimeSetups      ProjectRuntimeSetup[]
+  runtimeConnectors  RuntimeConnector[]
 
   @@unique([createdByUserId, creationIdempotencyKey], map: "uq_organizations_creator_idempotency")
   @@index([status, createdAt(sort: Desc), id(sort: Desc)], map: "idx_organizations_status_created")
@@ -681,4 +688,83 @@ model ProjectDiscoverySnapshot {
   @@index([organizationId, discoveredAt(sort: Desc)], map: "idx_project_discovery_snapshots_org_time")
   @@index([repositoryBindingId], map: "idx_project_discovery_snapshots_binding")
   @@map("project_discovery_snapshots")
+}
+
+model ProjectRuntimeSetup {
+  id                       String    @id @default(uuid()) @db.Uuid
+  tenantId                 String    @map("tenant_id")
+  organizationId           String    @map("organization_id") @db.Uuid
+  projectId                String    @map("project_id")
+  deploymentEnvironment    String    @map("deployment_environment") @db.VarChar(32)
+  connectionMode           String    @map("connection_mode") @db.VarChar(24)
+  monitoringStatus         String    @map("monitoring_status") @db.VarChar(32)
+  lastConnectionTestsJson  Json      @default("{}") @map("last_connection_tests_json")
+  updatedByIdentityUserId  String?   @map("updated_by_identity_user_id") @db.Uuid
+  createdAt                DateTime  @default(now()) @map("created_at")
+  updatedAt                DateTime  @updatedAt @map("updated_at")
+
+  project      Project       @relation(fields: [tenantId, organizationId, projectId], references: [tenantId, organizationId, id], onDelete: Restrict, map: "project_runtime_setups_project_fkey")
+  organization Organization  @relation(fields: [organizationId], references: [id], onDelete: Restrict, map: "project_runtime_setups_org_fkey")
+  updatedBy    IdentityUser? @relation("RuntimeSetupActor", fields: [updatedByIdentityUserId], references: [id], onDelete: Restrict, map: "project_runtime_setups_actor_fkey")
+
+  @@unique([tenantId, organizationId, projectId], map: "uq_project_runtime_setups_project")
+  @@map("project_runtime_setups")
+}
+
+model RuntimeConnector {
+  id                       String    @id @default(uuid()) @db.Uuid
+  tenantId                 String    @map("tenant_id")
+  organizationId           String    @map("organization_id") @db.Uuid
+  projectId                String    @map("project_id")
+  name                     String    @db.VarChar(100)
+  environment              String    @db.VarChar(32)
+  status                   String    @db.VarChar(32)
+  credentialHash           String?   @unique(map: "uq_runtime_connectors_cred_hash") @map("credential_hash") @db.Char(64)
+  credentialPrefix         String?   @map("credential_prefix") @db.VarChar(16)
+  enrollmentTokenHash      String?   @unique(map: "uq_runtime_connectors_enroll_hash") @map("enrollment_token_hash") @db.Char(64)
+  enrollmentExpiresAt      DateTime? @map("enrollment_expires_at")
+  approvedTargetsJson      Json      @default("[]") @map("approved_targets_json")
+  lastSeenAt               DateTime? @map("last_seen_at")
+  connectorVersion         String?   @map("connector_version") @db.VarChar(64)
+  revokedAt                DateTime? @map("revoked_at")
+  createdByIdentityUserId  String?   @map("created_by_identity_user_id") @db.Uuid
+  createdAt                DateTime  @default(now()) @map("created_at")
+  updatedAt                DateTime  @updatedAt @map("updated_at")
+
+  project      Project               @relation(fields: [tenantId, organizationId, projectId], references: [tenantId, organizationId, id], onDelete: Restrict, map: "runtime_connectors_project_fkey")
+  organization Organization          @relation(fields: [organizationId], references: [id], onDelete: Restrict, map: "runtime_connectors_org_fkey")
+  createdBy    IdentityUser?         @relation("RuntimeConnectorCreator", fields: [createdByIdentityUserId], references: [id], onDelete: Restrict, map: "runtime_connectors_actor_fkey")
+  jobs         RuntimeConnectorJob[]
+
+  @@index([tenantId, organizationId, projectId, status], map: "idx_runtime_connectors_project")
+  @@map("runtime_connectors")
+}
+
+model RuntimeConnectorJob {
+  id                 String    @id @default(uuid()) @db.Uuid
+  tenantId           String    @map("tenant_id")
+  organizationId     String    @map("organization_id") @db.Uuid
+  projectId          String    @map("project_id")
+  connectorId        String    @map("connector_id") @db.Uuid
+  scanId             String?   @map("scan_id")
+  operationType      String    @map("operation_type") @db.VarChar(32)
+  requestPayloadJson Json      @map("request_payload_json")
+  status             String    @db.VarChar(24)
+  leaseToken         String?   @map("lease_token") @db.Uuid
+  leaseExpiresAt     DateTime? @map("lease_expires_at")
+  expiresAt          DateTime  @map("expires_at")
+  attemptCount       Int       @default(0) @map("attempt_count")
+  maxAttempts        Int       @default(2) @map("max_attempts")
+  resultStatus       String?   @map("result_status") @db.VarChar(24)
+  resultPayloadJson  Json?     @map("result_payload_json")
+  submittedAt        DateTime? @map("submitted_at")
+  createdAt          DateTime  @default(now()) @map("created_at")
+  updatedAt          DateTime  @updatedAt @map("updated_at")
+
+  connector RuntimeConnector @relation(fields: [connectorId], references: [id], onDelete: Restrict, map: "runtime_connector_jobs_connector_fkey")
+  project   Project          @relation(fields: [tenantId, organizationId, projectId], references: [tenantId, organizationId, id], onDelete: Restrict, map: "runtime_connector_jobs_project_fkey")
+
+  @@index([connectorId, status, expiresAt], map: "idx_runtime_connector_jobs_poll")
+  @@index([scanId], map: "idx_runtime_connector_jobs_scan")
+  @@map("runtime_connector_jobs")
 }

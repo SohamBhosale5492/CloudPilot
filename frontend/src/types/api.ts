@@ -37,6 +37,7 @@ export interface ExpectedObservabilityModel {
 export interface ProjectTargetConfig {
   prometheusBaseUrl?: string;
   healthBaseUrl?: string;
+  serviceHealthUrls?: Record<string, string>;
   traceBackendUrl?: string;
   logBackendUrl?: string;
   logServiceLabel?: string;

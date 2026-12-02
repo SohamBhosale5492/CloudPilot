@@ -62,6 +62,7 @@ GRANT SELECT ON TABLE
   public.organization_members, public.project_organization_adoptions,
   public.organization_github_installations, public.project_github_repositories,
   public.project_discovery_snapshots,
+  public.project_runtime_setups, public.runtime_connectors, public.runtime_connector_jobs,
   public.remediation_executions, public.remediation_execution_events,
   public.github_connect_intents, public.oauth_auth_states, public.auth_sessions
 TO cloudpilot_runtime;
@@ -72,6 +73,7 @@ GRANT INSERT ON TABLE
   public.organization_members, public.organization_audit_events,
   public.project_organization_adoptions, public.organization_github_installations,
   public.project_github_repositories, public.project_discovery_snapshots,
+  public.project_runtime_setups, public.runtime_connectors, public.runtime_connector_jobs,
   public.remediation_executions,
   public.remediation_execution_events, public.github_connect_intents,
   public.oauth_auth_states, public.auth_sessions
@@ -107,6 +109,15 @@ GRANT UPDATE (repository_binding_id, github_repository_id, owner_login, reposito
   selected_branch, default_branch, commit_sha, engine_version, analysis_status, source_digest,
   snapshot_json, discovered_by_identity_user_id, discovered_at, updated_at)
   ON public.project_discovery_snapshots TO cloudpilot_runtime;
+GRANT UPDATE (deployment_environment, connection_mode, monitoring_status, last_connection_tests_json,
+  updated_by_identity_user_id, updated_at)
+  ON public.project_runtime_setups TO cloudpilot_runtime;
+GRANT UPDATE (name, environment, status, credential_hash, credential_prefix, enrollment_token_hash,
+  enrollment_expires_at, approved_targets_json, last_seen_at, connector_version, revoked_at, updated_at)
+  ON public.runtime_connectors TO cloudpilot_runtime;
+GRANT UPDATE (status, lease_token, lease_expires_at, attempt_count, result_status, result_payload_json,
+  submitted_at, updated_at)
+  ON public.runtime_connector_jobs TO cloudpilot_runtime;
 GRANT UPDATE (consumed_at, status, requested_at) ON public.github_connect_intents TO cloudpilot_runtime;
 GRANT UPDATE (status, stage, attempt_number, version, lease_owner, lease_token_hash, lease_expires_at,
   commit_sha, branch_name, branch_verified_at, pull_request_number, pull_request_url,

@@ -45,6 +45,18 @@ export class ScanQueueFullError extends Error {
   }
 }
 
+export interface ConnectorTelemetryBridge {
+  hasConnectorMode(tenantId: string, projectId: string): Promise<boolean>;
+  inspectViaConnector(input: {
+    tenantId: string;
+    projectId: string;
+    scanId: string;
+    requirement: ExpectedObservabilityModel["requirements"][number];
+    inspectorConfig: InspectorConfiguration;
+    signal: AbortSignal;
+  }): Promise<InspectorEvidence>;
+}
+
 export interface ScanRunnerOptions {
   workerId?: string;
   maxConcurrency?: number;
@@ -57,6 +69,7 @@ export interface ScanRunnerOptions {
   fetchImpl?: typeof fetch;
   telemetryNetworkPolicy?: TelemetryNetworkPolicy;
   dnsResolver?: TelemetryDnsResolver;
+  connectorBridge?: ConnectorTelemetryBridge;
   autoStart?: boolean;
 }
 
@@ -72,6 +85,7 @@ export class BoundedScanRunner {
   private readonly defaultFetchImpl?: typeof fetch;
   private readonly telemetryNetworkPolicy: TelemetryNetworkPolicy;
   private readonly dnsResolver?: TelemetryDnsResolver;
+  private readonly connectorBridge?: ConnectorTelemetryBridge;
 
   private runningCount = 0;
   private isShuttingDown = false;
@@ -99,6 +113,7 @@ export class BoundedScanRunner {
     this.defaultFetchImpl = options.fetchImpl;
     this.telemetryNetworkPolicy = options.telemetryNetworkPolicy ?? resolveTelemetryNetworkPolicyFromEnv();
     this.dnsResolver = options.dnsResolver;
+    this.connectorBridge = options.connectorBridge;
 
     this.scanRepo = new ScanRepository(prisma);
     this.projectRepo = new ProjectRepository(prisma);
@@ -358,11 +373,46 @@ export class BoundedScanRunner {
         dnsResolver: this.dnsResolver
       };
 
+      const serviceHealthUrls = isRecord(targetConfig.serviceHealthUrls) ? targetConfig.serviceHealthUrls : undefined;
+
+
+      const useConnectorMode = this.connectorBridge ? await this.connectorBridge.hasConnectorMode(tenantId, projectId) : false;
+
+
       // Gather evidence for requirements
+
+
       const evidences: InspectorEvidence[] = [];
+
+
       for (const requirement of model.requirements) {
+
+
         assertOwnership();
+
+
         try {
+
+
+          let effectiveConfig: InspectorConfiguration = inspectorConfig;
+
+
+          if (requirement.signal === "health") {
+
+
+            const healthRes = resolveRequirementServiceName(model, effectiveMetricConfigs, requirement);
+
+
+            if (healthRes.status === "resolved" && serviceHealthUrls && typeof serviceHealthUrls[healthRes.service] === "string") {
+
+
+              effectiveConfig = { ...inspectorConfig, healthBaseUrl: serviceHealthUrls[healthRes.service] as string };
+
+
+            }
+
+
+          }
           if (requirement.signal === "log") {
             const logResolution = resolveRequirementServiceName(model, effectiveMetricConfigs, requirement);
             if (logResolution.status === "ambiguous") {
@@ -386,14 +436,12 @@ export class BoundedScanRunner {
               });
               continue;
             }
-            const logConfig = logResolution.status === "resolved"
-              ? { ...inspectorConfig, logServiceName: logResolution.service }
-              : inspectorConfig;
-            const ev = await inspectExpectedObservabilityRequirement(requirement, logConfig);
+            const logConfig = logResolution.status === "resolved" ? { ...effectiveConfig, logServiceName: logResolution.service } : effectiveConfig;
+            const ev = useConnectorMode && this.connectorBridge ? await this.connectorBridge.inspectViaConnector({ tenantId, projectId, scanId, requirement, inspectorConfig: logConfig, signal: abortController.signal }) : await inspectExpectedObservabilityRequirement(requirement, logConfig);
             evidences.push(ev);
             continue;
           }
-          const ev = await inspectExpectedObservabilityRequirement(requirement, inspectorConfig);
+          const ev = useConnectorMode && this.connectorBridge ? await this.connectorBridge.inspectViaConnector({ tenantId, projectId, scanId, requirement, inspectorConfig: effectiveConfig, signal: abortController.signal }) : await inspectExpectedObservabilityRequirement(requirement, effectiveConfig);
           evidences.push(ev);
         } catch (inspectErr) {
           evidences.push({

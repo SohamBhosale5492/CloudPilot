@@ -227,6 +227,66 @@ export class CloudPilotApi {
   async saveProjectTargetConfig(projectId: string, targetConfig: ProjectTargetConfig): Promise<void> {
     await this.client.put(`/api/v1/projects/${encodeURIComponent(projectId)}/target-config`, { targetConfig });
   }
+  async getProjectRuntimeSetup(projectId: string): Promise<import("../types/runtime").RuntimeSetupResponse> {
+    return (await this.client.get<import("../types/runtime").RuntimeSetupResponse>(
+      `/api/v1/projects/${encodeURIComponent(projectId)}/runtime-setup`
+    )).data;
+  }
+  async saveProjectRuntimeSetup(
+    projectId: string,
+    input: {
+      deploymentEnvironment: import("../types/runtime").DeploymentEnvironment;
+      connectionMode: import("../types/runtime").RuntimeConnectionMode;
+      monitoringStatus: import("../types/runtime").MonitoringSetupStatus;
+    }
+  ): Promise<{ setup: import("../types/runtime").ProjectRuntimeSetup }> {
+    return (await this.client.put<{ setup: import("../types/runtime").ProjectRuntimeSetup }>(
+      `/api/v1/projects/${encodeURIComponent(projectId)}/runtime-setup`,
+      input
+    )).data;
+  }
+  async testProjectRuntimeConnections(
+    projectId: string,
+    overrides?: Partial<ProjectTargetConfig>
+  ): Promise<{ results: Record<string, import("../types/runtime").TargetConnectionTestResult> }> {
+    return (await this.client.post<{ results: Record<string, import("../types/runtime").TargetConnectionTestResult> }>(
+      `/api/v1/projects/${encodeURIComponent(projectId)}/runtime-setup/test-connection`,
+      overrides ?? {}
+    )).data;
+  }
+  async generateProjectMonitoringArtifacts(projectId: string): Promise<import("../types/runtime").MonitoringArtifactBundle> {
+    return (await this.client.post<import("../types/runtime").MonitoringArtifactBundle>(
+      `/api/v1/projects/${encodeURIComponent(projectId)}/runtime-setup/artifacts`,
+      {}
+    )).data;
+  }
+  async enrollProjectConnector(
+    projectId: string,
+    input: { name: string; environment: import("../types/runtime").DeploymentEnvironment; approvedTargets: string[] }
+  ): Promise<{ connector: import("../types/runtime").RuntimeConnectorSummary; enrollmentToken: string; expiresAt: string }> {
+    return (await this.client.post(
+      `/api/v1/projects/${encodeURIComponent(projectId)}/connectors/enroll`,
+      input
+    )).data;
+  }
+  async rotateProjectConnector(
+    projectId: string,
+    connectorId: string
+  ): Promise<{ connector: import("../types/runtime").RuntimeConnectorSummary; connectorToken: string }> {
+    return (await this.client.post(
+      `/api/v1/projects/${encodeURIComponent(projectId)}/connectors/${encodeURIComponent(connectorId)}/rotate`,
+      {}
+    )).data;
+  }
+  async revokeProjectConnector(
+    projectId: string,
+    connectorId: string
+  ): Promise<{ connector: import("../types/runtime").RuntimeConnectorSummary }> {
+    return (await this.client.post(
+      `/api/v1/projects/${encodeURIComponent(projectId)}/connectors/${encodeURIComponent(connectorId)}/revoke`,
+      {}
+    )).data;
+  }
   async configureGitHubRepository(projectId: string, repositoryUrl: string): Promise<{ projectId: string; configured: true; changed: boolean; repository: { owner: string; name: string; url: string; verified: false } }> {
     return (await this.client.put(`/api/v1/projects/${encodeURIComponent(projectId)}/github-repository`, { repositoryUrl })).data;
   }

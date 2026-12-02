@@ -6,6 +6,7 @@ import { useAuth } from "../auth/AuthProvider";
 import { hasPermission } from "../auth/permissions";
 import { CursorPager } from "../components/CursorPager";
 import { ArchitectureDiscoveryPanel } from "../components/ArchitectureDiscoveryPanel";
+import { RuntimeSetupWizardPanel } from "../components/RuntimeSetupWizardPanel";
 import { RequirementEditor } from "../components/RequirementEditor";
 import { SourceObservabilityPanel } from "../components/SourceObservabilityPanel";
 import { TelemetryTargetConfigPanel } from "../components/TelemetryTargetConfigPanel";
@@ -318,6 +319,8 @@ export function ProjectDetailPage() {
     <OrganizationGitHubBindingPanel projectId={projectId} readOnly={isArchived} onBindingChanged={() => setBindingRevision((rev) => rev + 1)} />
     <ArchitectureDiscoveryPanel key={bindingRevision} projectId={projectId} existingExpectedModel={project.expectedModel} existingTargetConfig={project.targetConfig}
       canUpdate={canMutateProject} onSaved={() => { void refreshProject(); }} />
+    <RuntimeSetupWizardPanel key={`runtime-${bindingRevision}`} projectId={projectId} existingTargetConfig={project.targetConfig} existingExpectedModel={project.expectedModel}
+      canUpdate={canMutateProject} onSaved={() => { void refreshProject(); }} onStartScan={() => { void startScan(); }} />
     <details className="surface-panel mb-3">
       <summary className="fw-semibold">Legacy repository URL &amp; manual telemetry settings</summary>
       <p className="small text-muted mt-2 mb-3">

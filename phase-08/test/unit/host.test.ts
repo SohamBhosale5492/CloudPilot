@@ -444,7 +444,7 @@ test("Phase 4: all intended Phase 08 route extensions are mounted exactly once a
   const publicExtensions = apiServer.publicRouteExtensions ?? [];
 
   assert.ok(Array.isArray(extensions), "route extensions must be an array");
-  assert.equal(extensions.length, 13, "exactly 13 Phase 08 route extensions must be mounted");
+  assert.equal(extensions.length, 14, "exactly 14 Phase 08 route extensions must be mounted");
 
   const classNames = extensions.map(e => e.constructor.name);
   assert.ok(classNames.includes("IdentityOrganizationApiRoutes"), "IdentityOrganizationApiRoutes mounted");
@@ -460,11 +460,13 @@ test("Phase 4: all intended Phase 08 route extensions are mounted exactly once a
   assert.ok(classNames.includes("RemediationProposalApiRoutes"), "RemediationProposalApiRoutes mounted");
   assert.ok(classNames.includes("RemediationReconciliationApiRoutes"), "RemediationReconciliationApiRoutes mounted");
   assert.ok(classNames.includes("WorkerStatusApiRoutes"), "WorkerStatusApiRoutes mounted");
+  assert.ok(classNames.includes("RuntimeSetupApiRoutes"), "RuntimeSetupApiRoutes mounted");
 
   const uniqueClassNames = new Set(classNames);
-  assert.equal(uniqueClassNames.size, 13, "every route extension class must be mounted exactly once");
+  assert.equal(uniqueClassNames.size, 14, "every route extension class must be mounted exactly once");
   assert.ok(publicExtensions.some((e) => e.constructor.name === "PublicAuthApiRoutes"), "PublicAuthApiRoutes mounted");
   assert.ok(publicExtensions.some((e) => e.constructor.name === "GitHubWebhookApiRoutes"), "GitHubWebhookApiRoutes mounted");
+  assert.ok(publicExtensions.some((e) => e.constructor.name === "PublicConnectorApiRoutes"), "PublicConnectorApiRoutes mounted");
 
   // Legacy RemediationApiRoutes must NOT be mounted when worker is disabled
   assert.equal(classNames.includes("RemediationApiRoutes"), false, "legacy RemediationApiRoutes must not be mounted when worker is disabled");

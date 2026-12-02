@@ -23,6 +23,8 @@ import { PrismaRemediationProposalRepository } from "./api/remediation-proposal-
 import { IdentityOrganizationApiRoutes } from "./api/identity-organization-api.js";
 import { OrganizationAuthorizationApiRoutes } from "./api/organization-authorization-api.js";
 import { ArchitectureApiRoutes, PrismaArchitectureProjectStore } from "./api/architecture-api.js";
+import { PublicConnectorApiRoutes, RuntimeSetupApiRoutes } from "./api/runtime-setup-api.js";
+import { PrismaConnectorTelemetryBridge, RuntimeConnectorService } from "./runtime/connector-service.js";
 import { PrismaIdentityResolver } from "./identity/identity-resolver.js";
 import { PrismaOrganizationService } from "./organizations/organization-service.js";
 import { PrismaOrganizationAuthorizationService } from "./organizations/authorization-service.js";
@@ -378,6 +380,9 @@ export function createCloudPilotHostFromEnvironment(
     contentsReadTokens
   ]);
   publicRouteExtensions.push(new GitHubWebhookApiRoutes(githubAppCredentialProvider, installationLifecycle));
+  const runtimeConnectors = new RuntimeConnectorService(prisma);
+  publicRouteExtensions.push(new PublicConnectorApiRoutes(runtimeConnectors));
+  routeExtensions.push(new RuntimeSetupApiRoutes(prisma, runtimeConnectors, workspaceAuthorization, telemetryNetworkPolicy));
   routeExtensions.push(new IdentityOrganizationApiRoutes(
     identityResolver,
     new PrismaOrganizationService(prisma),
@@ -520,7 +525,11 @@ export function createCloudPilotHostFromEnvironment(
     ...(resolvedAuth.jwtConfig ? { jwtConfig: resolvedAuth.jwtConfig } : {}),
     ...(resolvedAuth.githubOAuth ? { sessionAuthenticator: sessionService } : {}),
     allowedOrigins: resolvedAuth.session.allowedOrigins,
-    scanRunner: new BoundedScanRunner(prisma, { autoStart: false, telemetryNetworkPolicy }),
+    scanRunner: new BoundedScanRunner(prisma, {
+      autoStart: false,
+      telemetryNetworkPolicy,
+      connectorBridge: new PrismaConnectorTelemetryBridge(prisma, runtimeConnectors)
+    }),
     telemetryNetworkPolicy,
     publicRouteExtensions,
     routeExtensions,
