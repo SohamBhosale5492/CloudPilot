@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { Prisma, PrismaClient } from "@prisma/client";
 import { hasOrganizationPermission } from "../organizations/permissions.js";
 import type { TrustedRepositorySnapshot, RepositoryFileSnapshot } from "../remediation/execution-artifact.js";
@@ -17,7 +18,11 @@ const ALLOWED_PATHS = new Set([
   "config/observability/tracing.yaml"
 ]);
 const SHA = /^[0-9a-f]{40}$/i;
+const SHA256 = /^[0-9a-f]{64}$/;
 const DECIMAL_ID = /^[1-9]\d{0,18}$/;
+const RESUME_BRANCH = /^cloudpilot\/remediation\/[a-f0-9]{40}$/;
+const MAX_RESUME_TREE_ENTRIES = 10_000;
+const MAX_RESUME_TREE_DEPTH = 64;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 export type RepositorySnapshotErrorCode = "unauthorized" | "not_found" | "binding_changed" | "invalid_path" |
@@ -99,10 +104,20 @@ export class GitHubTrustedRepositorySnapshotReader implements TrustedRepositoryS
 
   async readSnapshot(request: TrustedRepositorySnapshotRequest): Promise<TrustedRepositorySnapshot> {
     if (!exactRequest(request)) throw new RepositorySnapshotError("invalid_path");
-    if (request.requireAbsentBranch !== undefined && !/^cloudpilot\/remediation\/[a-f0-9]{40}$/.test(request.requireAbsentBranch))
+    if (request.requireAbsentBranch !== undefined && request.requireResumableBranch !== undefined)
       throw new RepositorySnapshotError("invalid_path");
+    if (request.requireAbsentBranch !== undefined && !RESUME_BRANCH.test(request.requireAbsentBranch))
+      throw new RepositorySnapshotError("invalid_path");
+    if (request.requireResumableBranch !== undefined) {
+      const r = request.requireResumableBranch;
+      if (!r || typeof r !== "object" || !RESUME_BRANCH.test(r.branchName) || !SHA.test(r.commitSha) ||
+          (r.expectedBaseCommitSha !== undefined && !SHA.test(r.expectedBaseCommitSha)) ||
+          (r.expectedRenderedContentSha256 !== undefined && !SHA256.test(r.expectedRenderedContentSha256)))
+        throw new RepositorySnapshotError("invalid_path");
+    }
     const first = await this.authorize(request);
-    const token = await this.tokens.token(first.installationId, first.repositoryId, !!request.requireAbsentBranch);
+    const token = await this.tokens.token(first.installationId, first.repositoryId,
+      Boolean(request.requireAbsentBranch || request.requireResumableBranch));
 
     const repository = await this.getJson(`/repositories/${first.repositoryId}`, token, first.installationId);
     const repo = asRecord(repository);
@@ -213,6 +228,12 @@ export class GitHubTrustedRepositorySnapshotReader implements TrustedRepositoryS
       if (!Array.isArray(pulls)) throw new RepositorySnapshotError("invalid_github_response");
       if (pulls.length !== 0) throw new RepositorySnapshotError("binding_changed");
     }
+    if (request.requireResumableBranch) {
+      await this.verifyResumableBranchAndCommit({
+        first, token, baseCommitSha: commitSha, baseRootTreeSha: rootTreeSha,
+        filePath: request.filePath, originalAbsent: fileAbsent, resumable: request.requireResumableBranch
+      });
+    }
     const finalAuthorization = await this.authorize(request);
     assertSameBinding(first, finalAuthorization);
     return Object.freeze({
@@ -273,6 +294,130 @@ export class GitHubTrustedRepositorySnapshotReader implements TrustedRepositoryS
     }, { isolationLevel: "Serializable" });
   }
 
+  private async verifyResumableBranchAndCommit(input: {
+    first: BindingSnapshot;
+    token: string;
+    baseCommitSha: string;
+    baseRootTreeSha: string;
+    filePath: string;
+    originalAbsent: boolean;
+    resumable: NonNullable<TrustedRepositorySnapshotRequest["requireResumableBranch"]>;
+  }): Promise<void> {
+    const { first, token, baseCommitSha, baseRootTreeSha, filePath, originalAbsent, resumable } = input;
+    if (resumable.expectedBaseCommitSha && resumable.expectedBaseCommitSha.toLowerCase() !== baseCommitSha) {
+      throw new RepositorySnapshotError("binding_changed");
+    }
+    const repoPrefix = `/repos/${safeUrlPart(first.owner)}/${safeUrlPart(first.name)}`;
+    const branch = resumable.branchName.split("/").map(safeUrlPart).join("/");
+    const matches = await this.getJson(`${repoPrefix}/git/matching-refs/heads/${branch}`, token, first.installationId);
+    if (!Array.isArray(matches)) throw new RepositorySnapshotError("invalid_github_response");
+    const exactRef = matches.map(asRecord).find((item) => item?.ref === `refs/heads/${resumable.branchName}`);
+    const refSha = githubSha(asRecord(exactRef?.object)?.sha);
+    if (!exactRef || refSha !== resumable.commitSha.toLowerCase()) {
+      throw new RepositorySnapshotError("binding_changed");
+    }
+
+    const head = encodeURIComponent(`${first.owner}:${resumable.branchName}`);
+    const pulls = await this.getJson(`${repoPrefix}/pulls?head=${head}&state=all&per_page=100`, token, first.installationId);
+    if (!Array.isArray(pulls)) throw new RepositorySnapshotError("invalid_github_response");
+    if (pulls.length !== 0) throw new RepositorySnapshotError("binding_changed");
+
+    const commitRecord = asRecord(await this.getJson(`${repoPrefix}/git/commits/${safeUrlPart(refSha)}`, token, first.installationId));
+    const commitTreeSha = githubSha(asRecord(commitRecord?.tree)?.sha);
+    const parents = Array.isArray(commitRecord?.parents) ? commitRecord.parents.map(asRecord) : null;
+    if (!commitRecord || githubSha(commitRecord.sha) !== refSha || !commitTreeSha ||
+        !parents || parents.length !== 1 || githubSha(parents[0]?.sha) !== baseCommitSha) {
+      throw new RepositorySnapshotError("binding_changed");
+    }
+
+    const treeCache = new Map<string, Promise<Record<string, unknown>>>();
+    const [baseEntries, resumeEntries] = await Promise.all([
+      this.flattenGitTree(repoPrefix, baseRootTreeSha, token, first.installationId, treeCache),
+      this.flattenGitTree(repoPrefix, commitTreeSha, token, first.installationId, treeCache)
+    ]);
+    const resumedFile = verifySingleFileTreeDelta(baseEntries, resumeEntries, filePath, originalAbsent ? "create" : "update");
+    if (!resumedFile) throw new RepositorySnapshotError("binding_changed");
+
+    if (resumable.expectedRenderedContentSha256) {
+      const blob = asRecord(await this.getJson(`${repoPrefix}/git/blobs/${resumedFile.sha}`, token, first.installationId));
+      if (!blob || githubSha(blob.sha) !== resumedFile.sha || blob.encoding !== "base64" || typeof blob.content !== "string" ||
+          !Number.isSafeInteger(blob.size) || (blob.size as number) < 0 || (blob.size as number) > SNAPSHOT_FILE_LIMIT_BYTES) {
+        throw new RepositorySnapshotError("invalid_github_response");
+      }
+      const compactBase64 = blob.content.replace(/[\r\n\t ]/g, "");
+      if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(compactBase64)) {
+        throw new RepositorySnapshotError("invalid_github_response");
+      }
+      const bytes = Buffer.from(compactBase64, "base64");
+      if (bytes.toString("base64") !== compactBase64 || bytes.byteLength !== blob.size ||
+          gitBlobSha(bytes) !== resumedFile.sha) {
+        throw new RepositorySnapshotError("invalid_github_response");
+      }
+      try { new TextDecoder("utf-8", { fatal: true }).decode(bytes); }
+      catch { throw new RepositorySnapshotError("invalid_github_response"); }
+      if (createHash("sha256").update(bytes).digest("hex") !== resumable.expectedRenderedContentSha256) {
+        throw new RepositorySnapshotError("binding_changed");
+      }
+    }
+  }
+
+  private async flattenGitTree(
+    repoPrefix: string,
+    rootTreeSha: string,
+    token: string,
+    installationId: string,
+    treeCache: Map<string, Promise<Record<string, unknown>>> = new Map()
+  ) {
+    const entries = new Map<string, { type: string; mode: string; sha: string }>();
+    const visitedPaths = new Set<string>();
+    let count = 0;
+    const fetchTree = (treeSha: string): Promise<Record<string, unknown>> => {
+      let cached = treeCache.get(treeSha);
+      if (!cached) {
+        cached = this.getJson(`${repoPrefix}/git/trees/${treeSha}`, token, installationId).then((raw) => {
+          const treeObj = asRecord(raw);
+          if (!treeObj || treeObj.truncated === true || !Array.isArray(treeObj.tree)) {
+            throw new RepositorySnapshotError("invalid_github_response");
+          }
+          return treeObj;
+        });
+        treeCache.set(treeSha, cached);
+      }
+      return cached;
+    };
+    const walk = async (treeSha: string, prefix: string, ancestors: Set<string>, depth: number): Promise<void> => {
+      if (depth > MAX_RESUME_TREE_DEPTH || ancestors.has(treeSha)) throw new RepositorySnapshotError("invalid_github_response");
+      const treeObj = await fetchTree(treeSha);
+      const nextAncestors = new Set(ancestors).add(treeSha);
+      const subtrees: Array<{ sha: string; path: string }> = [];
+      for (const rawItem of treeObj.tree as unknown[]) {
+        const item = asRecord(rawItem);
+        const itemPath = typeof item?.path === "string" ? item.path : null;
+        const itemType = typeof item?.type === "string" ? item.type : null;
+        const itemMode = typeof item?.mode === "string" ? item.mode : null;
+        const itemSha = githubSha(item?.sha);
+        if (!itemPath || !itemType || !itemMode || !itemSha) throw new RepositorySnapshotError("invalid_github_response");
+        const fullPath = prefix ? `${prefix}/${itemPath}` : itemPath;
+        count++;
+        if (fullPath.length > 1024 || count > MAX_RESUME_TREE_ENTRIES || visitedPaths.has(fullPath)) {
+          throw new RepositorySnapshotError("invalid_github_response");
+        }
+        visitedPaths.add(fullPath);
+        if (itemType === "tree") {
+          if (itemMode !== "040000" && itemMode !== "40000") throw new RepositorySnapshotError("invalid_github_response");
+          subtrees.push({ sha: itemSha, path: fullPath });
+        } else {
+          entries.set(fullPath, { type: itemType, mode: itemMode, sha: itemSha });
+        }
+      }
+      if (subtrees.length > 0) {
+        await Promise.all(subtrees.map((sub) => walk(sub.sha, sub.path, nextAncestors, depth + 1)));
+      }
+    };
+    await walk(rootTreeSha, "", new Set(), 0);
+    return entries;
+  }
+
   private async getJson(path: string, token: string, installationId: string): Promise<unknown> {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), this.timeoutMs);
@@ -309,4 +454,27 @@ function assertSameBinding(a: BindingSnapshot, b: BindingSnapshot): void {
   if (a.repositoryId !== b.repositoryId || a.installationId !== b.installationId ||
       a.installationRecordId !== b.installationRecordId || a.owner !== b.owner || a.name !== b.name)
     throw new RepositorySnapshotError("binding_changed");
+}
+
+function verifySingleFileTreeDelta(
+  base: Map<string, { type: string; mode: string; sha: string }>,
+  next: Map<string, { type: string; mode: string; sha: string }>,
+  filePath: string,
+  operation: "create" | "update"
+): { sha: string } | null {
+  const before = base.get(filePath);
+  const after = next.get(filePath);
+  if (operation === "create" ? before !== undefined : !before || before.type !== "blob" || before.mode !== "100644") return null;
+  if (!after || after.type !== "blob" || after.mode !== "100644") return null;
+  const keys = new Set([...base.keys(), ...next.keys()]);
+  let changed = 0;
+  for (const key of keys) {
+    const a = base.get(key);
+    const b = next.get(key);
+    if (!a || !b || a.type !== b.type || a.mode !== b.mode || a.sha !== b.sha) {
+      if (key !== filePath) return null;
+      changed++;
+    }
+  }
+  return changed === 1 ? { sha: after.sha } : null;
 }

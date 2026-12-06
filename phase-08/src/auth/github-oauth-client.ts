@@ -17,6 +17,7 @@ export type GitHubOAuthErrorCode =
 export interface GitHubOAuthErrorDetails {
   readonly providerError?: string;
   readonly httpStatus?: number;
+  readonly operation?: "token_exchange" | "user_profile";
 }
 
 function sanitizeProviderErrorCode(value: unknown): string | undefined {
@@ -234,7 +235,7 @@ export class GitHubOAuthClient {
     } catch (error) {
       if (error instanceof GitHubOAuthClientError) throw error;
       if (error instanceof Error && error.name === "AbortError") {
-        throw new GitHubOAuthClientError("timeout", "GitHub OAuth token exchange timed out.");
+        throw new GitHubOAuthClientError("timeout", "GitHub OAuth token exchange timed out.", { operation: "token_exchange" });
       }
       throw new GitHubOAuthClientError("token_exchange_failed", "GitHub OAuth token exchange failed.");
     } finally {
@@ -299,7 +300,7 @@ export class GitHubOAuthClient {
     } catch (error) {
       if (error instanceof GitHubOAuthClientError) throw error;
       if (error instanceof Error && error.name === "AbortError") {
-        throw new GitHubOAuthClientError("timeout", "GitHub user profile request timed out.");
+        throw new GitHubOAuthClientError("timeout", "GitHub user profile request timed out.", { operation: "user_profile" });
       }
       throw new GitHubOAuthClientError("user_profile_failed", "GitHub user profile lookup failed.");
     } finally {

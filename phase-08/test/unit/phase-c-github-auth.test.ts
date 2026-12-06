@@ -227,7 +227,7 @@ test("Phase C GitHubOAuthClient: rejects invalid codes, redirects, bad payloads,
         });
       });
     }) as typeof fetch, 20).exchangeCodeForProfile({ code: "good-code", codeVerifier: verifier }),
-    (error: unknown) => error instanceof GitHubOAuthClientError && error.code === "timeout"
+    (error: unknown) => error instanceof GitHubOAuthClientError && error.code === "timeout" && error.details?.operation === "token_exchange"
   );
 });
 

@@ -111,6 +111,7 @@ export interface SanitizedAuthCallbackDiagnostic {
   readonly errorCode: string;
   readonly providerError?: string;
   readonly httpStatus?: number;
+  readonly operation?: "token_exchange" | "user_profile";
   readonly timestamp: string;
 }
 
@@ -433,6 +434,7 @@ export class PublicAuthApiRoutes implements PublicRouteExtension {
           errorCode: error.code,
           ...(error.details?.providerError ? { providerError: error.details.providerError } : {}),
           ...(error.details?.httpStatus !== undefined ? { httpStatus: error.details.httpStatus } : {}),
+          ...(error.details?.operation ? { operation: error.details.operation } : {}),
           timestamp: new Date().toISOString()
         });
         this.redirectToLoginError(context.req, context.res, outcome);

@@ -80,14 +80,15 @@ export type ArtifactOnlyDraftPullRequestResult =
   | { readonly kind: "manual_review"; readonly code: "ambiguous_branch_creation" | "ambiguous_pull_request_creation" |
       "pull_request_conflict" | "pull_request_verification_failed" | "base_moved_draft_closed" |
       "base_mismatch_draft_closed" | "base_moved_draft_close_failed" | "base_moved_existing_draft" |
-      "base_moved_before_pull_request" |
+      "base_moved_before_pull_request" | "draft_pr_unsupported" | "pull_request_validation_failed" |
       "lease_lost_after_write" | "ambiguous_remote_operation";
       readonly pullRequestNumber?: number; readonly pullRequestUrl?: string; readonly branchName: string;
-      readonly commitSha?: string; readonly artifactHash?: string };
+      readonly commitSha?: string; readonly artifactHash?: string;
+      readonly httpStatus?: number; readonly githubRequestId?: string; readonly validationSummary?: string };
 
-/** Deterministic, bounded Git ref derived only from trusted proposal/artifact identity. */
+/** Deterministic, bounded Git ref derived only from trusted proposal/artifact identity (or verified PR-resume target). */
 export function deriveRemediationBranchName(capability: AuthorizedArtifactGitHubCapability): string {
-  return remediationBranchName(capability.proposalId, capability.artifactHash);
+  return capability.resumePullRequest?.branchName ?? remediationBranchName(capability.proposalId, capability.artifactHash);
 }
 
 /**
@@ -143,7 +144,7 @@ export class ArtifactOnlyGitHubDraftPrPublisher {
         identity.operation.baseCommitSha !== capability.baseCommitSha || identity.expected.headRef !== branchName ||
         identity.expected.headSha !== persistedCommitSha || identity.expected.baseRef !== capability.baseRef ||
         identity.expected.baseSha !== capability.baseCommitSha || identity.expected.headRepositoryId !== capability.repositoryId ||
-        identity.expected.baseRepositoryId !== capability.repositoryId || identity.expected.draft !== true ||
+        identity.expected.baseRepositoryId !== capability.repositoryId || identity.expected.draft !== (capability.pullRequestMode === "draft") ||
         identity.expected.state !== "open") return null;
     const prCapability = await this.capabilities.issueDraftPullRequestCapability(capability);
     if (!prCapability) return null;
@@ -240,6 +241,11 @@ export class ArtifactOnlyGitHubDraftPrPublisher {
       if (branch && branch.sha !== writeResult.commitSha) {
         return { kind: "failed", code: "branch_conflict" };
       }
+      if (capability.resumePullRequest) {
+        if (writeResult.commitSha !== capability.resumePullRequest.commitSha || !branch) {
+          return { kind: "failed", code: "branch_conflict" };
+        }
+      }
       if (!branch) {
         await guard();
         branchMutationStarted = true;
@@ -299,10 +305,15 @@ export class ArtifactOnlyGitHubDraftPrPublisher {
       const prRepository = await pullClient.resolveRepository(controller.signal);
       if (!matchesRepository(prRepository, capability)) throw new PublishFailure("invalid_trust_input");
 
-      let existing = await listPullRequests(pullClient, prRepository, branchName, capability.baseRef, controller.signal);
+      let existing = capability.resumePullRequest
+        ? await pullClient.listPullRequestsForHead(prRepository, branchName, null, controller.signal)
+        : await listPullRequests(pullClient, prRepository, branchName, capability.baseRef, controller.signal);
       if (existing.length > 1) return { kind: "manual_review", code: "pull_request_conflict", branchName };
       if (existing.length === 1) {
         const prior = existing[0]!;
+        if (capability.resumePullRequest) {
+          return manualPr("pull_request_conflict", prior, branchName);
+        }
         if (!isExpectedPullRequest(prior, capability, branchName, writeResult.commitSha)) {
           const baseCurrent = await currentBaseMatches(contentClient, repository, capability, controller.signal);
           if (isSafeToClose(prior, capability, branchName, writeResult.commitSha) &&
@@ -335,19 +346,21 @@ export class ArtifactOnlyGitHubDraftPrPublisher {
       pullRequestMutationStarted = true;
       let created: GitHubPullRequest | undefined;
       let reconciled = false;
+      const isDraftPr = capability.pullRequestMode === "draft";
       const prInput = Object.freeze({ head: branchName, base: capability.baseRef,
         title: "CloudPilot: approved observability remediation",
-        body: `Approved artifact: ${capability.artifactHash}\nVerified commit: ${writeResult.commitSha}` });
+        body: `Approved artifact: ${capability.artifactHash}\nVerified commit: ${writeResult.commitSha}`,
+        draft: isDraftPr });
       const prOperation = internalMutationBoundary<GitHubPullRequest, GitHubPullRequest>({
         stage: "pull_request",
         scope: mutationScope(capability),
         requestFingerprint: githubMutationRequestFingerprint("POST", githubMutationTarget(prRepository, "/pulls"),
-          JSON.stringify({ head: prInput.head, base: prInput.base, title: prInput.title, body: prInput.body, draft: true })),
+          JSON.stringify({ head: prInput.head, base: prInput.base, title: prInput.title, body: prInput.body, draft: isDraftPr })),
         operation: { branchName, headCommitSha: writeResult.commitSha, baseRef: capability.baseRef,
-          baseCommitSha: capability.baseCommitSha, title: prInput.title, body: prInput.body, draft: true },
+          baseCommitSha: capability.baseCommitSha, title: prInput.title, body: prInput.body, draft: isDraftPr },
         expected: { headRef: branchName, headSha: writeResult.commitSha, baseRef: capability.baseRef,
           baseSha: capability.baseCommitSha, headRepositoryId: capability.repositoryId,
-          baseRepositoryId: capability.repositoryId, draft: true, state: "open" },
+          baseRepositoryId: capability.repositoryId, draft: isDraftPr, state: "open" },
         mutate: async (identity) => { await guard(); return pullClient.createDraftPullRequest(prRepository, prInput,
           mutationCorrelation(input.executionSession, identity), controller.signal); },
         verify: async (response) => {
@@ -382,8 +395,23 @@ export class ArtifactOnlyGitHubDraftPrPublisher {
         }
         if (existing.length !== 1 || !isExpectedPullRequest(existing[0]!, capability, branchName, writeResult.commitSha)) {
           const conflicting = existing[0];
-          return conflicting ? manualPr("ambiguous_pull_request_creation", conflicting, branchName) :
-            { kind: "manual_review", code: "ambiguous_pull_request_creation", branchName };
+          const errMeta = error instanceof ArtifactGitHubClientError
+            ? {
+                ...(error.httpStatus !== undefined ? { httpStatus: error.httpStatus } : {}),
+                ...(error.githubRequestId ? { githubRequestId: error.githubRequestId } : {}),
+                ...(error.validationSummary ? { validationSummary: error.validationSummary } : {})
+              }
+            : {};
+          if (conflicting) {
+            return manualPr("ambiguous_pull_request_creation", conflicting, branchName, errMeta);
+          }
+          if (error instanceof ArtifactGitHubClientError && error.code === "validation_failed") {
+            const code = error.safeReasonCode === "draft_pr_unsupported"
+              ? "draft_pr_unsupported"
+              : "pull_request_validation_failed";
+            return { kind: "manual_review", code, branchName, ...errMeta };
+          }
+          return { kind: "manual_review", code: "ambiguous_pull_request_creation", branchName, ...errMeta };
         }
         created = existing[0];
         reconciled = true;
@@ -539,10 +567,14 @@ function matchesPullRequestCapability(pr: AuthorizedArtifactPullRequestCapabilit
     pr.installationRecordId === capability.installationRecordId && pr.installationId === capability.installationId &&
     pr.repositoryId === capability.repositoryId && pr.executionContextHash === capability.executionContextHash &&
     pr.artifactHash === capability.artifactHash && pr.baseRef === capability.baseRef &&
-    pr.baseCommitSha === capability.baseCommitSha && pr.lease.remediationId === capability.lease.remediationId &&
+    pr.baseCommitSha === capability.baseCommitSha && pr.pullRequestMode === capability.pullRequestMode &&
+    pr.resumePullRequest?.branchName === capability.resumePullRequest?.branchName &&
+    pr.resumePullRequest?.commitSha === capability.resumePullRequest?.commitSha &&
+    pr.lease.remediationId === capability.lease.remediationId &&
     pr.lease.workerId === capability.lease.workerId && pr.lease.leaseTokenHash === capability.lease.leaseTokenHash &&
-    pr.lease.expiresAt === capability.lease.expiresAt && pr.permissions.pull_requests === "write" &&
-    pr.permissions.metadata === "read" && Object.keys(pr.permissions).length === 2;
+    pr.lease.expiresAt === capability.lease.expiresAt &&
+    pr.permissions.contents === "read" && pr.permissions.pull_requests === "write" &&
+    pr.permissions.metadata === "read" && Object.keys(pr.permissions).length === 3;
 }
 
 async function readBranch(client: ArtifactOnlyGitHubClient, repository: GitHubRepositoryIdentity, branch: string,
@@ -567,7 +599,8 @@ async function currentBaseMatches(client: ArtifactOnlyGitHubClient, repository: 
 
 function isExpectedPullRequest(pr: GitHubPullRequest, capability: AuthorizedArtifactGitHubCapability, branch: string,
   commitSha: string): boolean {
-  return pr.state === "open" && pr.draft && pr.number > 0 && SHA1.test(pr.headSha) && pr.headRef === branch &&
+  const expectedDraft = capability.pullRequestMode === "draft";
+  return pr.state === "open" && pr.draft === expectedDraft && pr.number > 0 && SHA1.test(pr.headSha) && pr.headRef === branch &&
     pr.headSha === commitSha && pr.headRepositoryId === capability.repositoryId && pr.baseRepositoryId === capability.repositoryId &&
     pr.baseRef === capability.baseRef && pr.baseSha === capability.baseCommitSha;
 }
@@ -579,7 +612,8 @@ function isSafeToClose(pr: GitHubPullRequest, capability: AuthorizedArtifactGitH
 
 function sameDraftScope(pr: GitHubPullRequest, capability: AuthorizedArtifactGitHubCapability, branch: string,
   expectedHeadSha: string): boolean {
-  return pr.draft && pr.headRef === branch &&
+  const expectedDraft = capability.pullRequestMode === "draft";
+  return pr.draft === expectedDraft && pr.headRef === branch &&
     pr.headSha === expectedHeadSha &&
     pr.headRepositoryId === capability.repositoryId && pr.baseRepositoryId === capability.repositoryId &&
     pr.baseRef === capability.baseRef;
@@ -594,12 +628,14 @@ function result(pr: GitHubPullRequest, branchName: string, write: VerifiedArtifa
 }
 
 function manualPr(code: Exclude<ArtifactOnlyDraftPullRequestResult, { kind: "draft_pull_request" | "failed" }>['code'] | "base_moved_draft_closed",
-  pr: GitHubPullRequest, branchName: string): ArtifactOnlyDraftPullRequestResult {
-  return Object.freeze({ kind: "manual_review", code, pullRequestNumber: pr.number, pullRequestUrl: pr.url, branchName });
+  pr: GitHubPullRequest, branchName: string,
+  extra?: { readonly httpStatus?: number; readonly githubRequestId?: string; readonly validationSummary?: string }): ArtifactOnlyDraftPullRequestResult {
+  return Object.freeze({ kind: "manual_review", code, pullRequestNumber: pr.number, pullRequestUrl: pr.url, branchName, ...extra });
 }
 
 function isAmbiguousOrConflict(error: unknown): boolean {
   return error instanceof ArtifactGitHubClientError &&
     (error.code === "network_failure" || error.code === "timeout" || error.code === "aborted" ||
-      error.code === "upstream_failure" || error.code === "invalid_response" || error.code === "conflict");
+      error.code === "upstream_failure" || error.code === "invalid_response" || error.code === "conflict" ||
+      error.code === "validation_failed");
 }

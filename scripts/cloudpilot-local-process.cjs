@@ -2,6 +2,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { spawn } = require("node:child_process");
 const { pathToFileURL } = require("node:url");
+const { parseEnv } = require("node:util");
 
 if (process.argv[2] === "--spawn-detached") {
   const [roleArg, markerArg, outLog, errLog, pidFile] = process.argv.slice(3);
@@ -60,6 +61,20 @@ async function run() {
   if (role === "api") {
     const phase = path.join(root, "phase-08");
     if (process.cwd().toLowerCase() !== phase.toLowerCase()) throw new Error("Run the API from phase-08.");
+    // WMI-created detached processes can inherit a stale user-level environment.
+    // The local API's operator-approved telemetry policy is the one in its .env.
+    let localSettings;
+    try { localSettings = parseEnv(fs.readFileSync(path.join(phase, ".env"), "utf8")); }
+    catch { throw new Error("Could not read the local API telemetry policy from phase-08/.env."); }
+    for (const key of [
+      "CLOUDPILOT_TELEMETRY_NETWORK_MODE",
+      "CLOUDPILOT_TELEMETRY_ALLOWED_LOCAL_TARGETS",
+      "CLOUDPILOT_TELEMETRY_ALLOWED_PRIVATE_TARGETS",
+      "CLOUDPILOT_TELEMETRY_ALLOWED_PUBLIC_PORTS"
+    ]) {
+      if (Object.prototype.hasOwnProperty.call(localSettings, key)) process.env[key] = localSettings[key];
+      else delete process.env[key];
+    }
     const missing = ["DATABASE_URL", "OIDC_ISSUER", "OIDC_AUDIENCE", "OIDC_TENANT_ID", "OIDC_ALLOWED_CLIENT_IDS"]
       .filter((key) => !process.env[key]?.trim());
     if (missing.length) throw new Error(`Missing API configuration: ${missing.join(", ")}.`);

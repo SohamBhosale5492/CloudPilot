@@ -77,7 +77,9 @@ export interface RemediationExecutionSession {
   recordFailure(stage: ExecutionStage, code: string): Promise<"failed" | "manual_review">;
   requireManualReview(stage: ExecutionStage, code: string,
     details?: { readonly commitSha?: string; readonly branchName?: string;
-      readonly pullRequestNumber?: number; readonly pullRequestUrl?: string }): Promise<void>;
+      readonly pullRequestNumber?: number; readonly pullRequestUrl?: string;
+      readonly httpStatus?: number; readonly githubRequestId?: string; readonly classification?: string; readonly validationSummary?: string }): Promise<void>;
+  confirmResumedBranch(input: { readonly capability: AuthorizedArtifactGitHubCapability; readonly writeResult: VerifiedArtifactOnlyGitHubWriteResult }): Promise<void>;
   complete(): Promise<void>;
 }
 
@@ -859,6 +861,7 @@ export class RemediationExecutionPersistenceService {
       requireManualReview(stage: ExecutionStage, code: string, details?: Parameters<RemediationExecutionSession["requireManualReview"]>[2]) {
         return service.requireManualReview(lease, initial.id, stage, code, details);
       },
+      confirmResumedBranch(input: Parameters<RemediationExecutionSession["confirmResumedBranch"]>[0]) { return service.confirmResumedBranch(lease, initial.id, initial.attemptNumber, input); },
       complete() { return service.complete(lease, initial.id); }
     });
     sessions.add(session);
@@ -1207,13 +1210,60 @@ export class RemediationExecutionPersistenceService {
 
   private async requireManualReview(lease: RemediationLease, executionId: string, stage: ExecutionStage, code: string,
     details?: { readonly commitSha?: string; readonly branchName?: string;
-      readonly pullRequestNumber?: number; readonly pullRequestUrl?: string }): Promise<void> {
+      readonly pullRequestNumber?: number; readonly pullRequestUrl?: string;
+      readonly httpStatus?: number; readonly githubRequestId?: string; readonly classification?: string; readonly validationSummary?: string }): Promise<void> {
     validateCode(code);
     validateOptionalDetails(details);
     await this.prisma.$transaction(async (tx) => {
       const row = await lockExecution(tx, lease, executionId);
       await transitionToManualReview(tx, row, stage, code, this.auditWriter, details);
       await settleRunningRemediation(tx, lease, "failed", code, details);
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+  }
+
+  private async confirmResumedBranch(lease: RemediationLease, executionId: string, attempt: number,
+    input: { readonly capability: AuthorizedArtifactGitHubCapability; readonly writeResult: VerifiedArtifactOnlyGitHubWriteResult }): Promise<void> {
+    if (!input || !isAuthorizedArtifactGitHubCapability(input.capability) || !input.capability.resumePullRequest ||
+        !isVerifiedArtifactOnlyGitHubWriteResult(input.writeResult, input.capability)) {
+      throw new RemediationExecutionPersistenceError("invalid_input");
+    }
+    const resume = input.capability.resumePullRequest;
+    if (!BRANCH.test(resume.branchName) || !SHA1.test(resume.commitSha) || input.writeResult.commitSha !== resume.commitSha) {
+      throw new RemediationExecutionPersistenceError("invalid_input");
+    }
+    await this.prisma.$transaction(async (tx) => {
+      const row = await lockExecution(tx, lease, executionId);
+      if (row.attemptNumber !== attempt || !capabilityMatchesExecution(input.capability, row)) {
+        throw new RemediationExecutionPersistenceError("claim_not_authorized");
+      }
+      if (row.status !== "execution_started" || row.commitSha !== null || row.branchName !== null ||
+          (await pendingIntentCount(tx, row)) !== 0) {
+        throw new RemediationExecutionPersistenceError("invalid_transition");
+      }
+      const artifactMatch = await tx.$queryRaw<Array<{ matched: boolean }>>`
+        SELECT (
+          execution_artifact->'resumePullRequest'->>'branchName' = ${resume.branchName}
+          AND execution_artifact->'resumePullRequest'->>'commitSha' = ${resume.commitSha}
+        ) AS matched
+        FROM remediations WHERE id = ${lease.id} AND tenant_id = ${lease.tenantId}
+      `;
+      if (!artifactMatch[0]?.matched) {
+        throw new RemediationExecutionPersistenceError("claim_not_authorized");
+      }
+      const changed = await tx.$executeRaw`
+        UPDATE remediation_executions SET status = 'branch_verified', stage = 'branch',
+          commit_sha = ${resume.commitSha}, commit_verified_at = clock_timestamp(),
+          branch_name = ${resume.branchName}, branch_verified_at = clock_timestamp(),
+          version = version + 1, updated_at = clock_timestamp()
+        WHERE id = ${executionId}::uuid AND version = ${row.version}
+          AND lease_token_hash = ${hash(lease.leaseToken)} AND lease_expires_at > clock_timestamp()
+      `;
+      if (changed !== 1) throw new RemediationExecutionPersistenceError("execution_conflict");
+      const updatedRow = { ...row, status: "branch_verified" as ExecutionStatus, stage: "branch" as ExecutionStage,
+        commitSha: resume.commitSha, branchName: resume.branchName };
+      await this.auditWriter(tx, auditFor(updatedRow, "REMEDIATION_EXECUTION_RESUMED_BRANCH_VERIFIED", {
+        artifactHash: row.artifactHash, branchName: resume.branchName, commitSha: resume.commitSha
+      }));
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
   }
 
@@ -1403,7 +1453,8 @@ async function pendingIntentCount(tx: Tx, row: ExecutionRow): Promise<number> {
 async function transitionToManualReview(tx: Tx, row: ExecutionRow, stage: ExecutionStage, code: string,
   auditWriter: ExecutionAuditWriter,
   details?: { readonly commitSha?: string; readonly branchName?: string;
-    readonly pullRequestNumber?: number; readonly pullRequestUrl?: string },
+    readonly pullRequestNumber?: number; readonly pullRequestUrl?: string;
+    readonly httpStatus?: number; readonly githubRequestId?: string; readonly classification?: string; readonly validationSummary?: string },
   recoveryLease?: SystemRecoveryLease): Promise<boolean> {
   const tokenHash = recoveryLease ? hash(recoveryLease.leaseToken) : null;
   const changed = await tx.$executeRaw`
@@ -1422,15 +1473,22 @@ async function transitionToManualReview(tx: Tx, row: ExecutionRow, stage: Execut
     if (recoveryLease) return false;
     throw new RemediationExecutionPersistenceError("execution_conflict");
   }
+  const extraMetadata = {
+    ...(details?.httpStatus !== undefined ? { httpStatus: details.httpStatus } : {}),
+    ...(details?.githubRequestId ? { githubRequestId: details.githubRequestId } : {}),
+    ...(details?.classification ? { classification: details.classification } : {}),
+    ...(details?.validationSummary ? { validationSummary: details.validationSummary } : {})
+  };
   await appendEvent(tx, row, "manual_review_required", stage, null, null, null, null,
     details?.branchName ?? row.branchName, details?.commitSha ?? row.commitSha,
-    details?.pullRequestNumber ?? row.pullRequestNumber, undefined, details?.pullRequestUrl ?? row.pullRequestUrl, code);
+    details?.pullRequestNumber ?? row.pullRequestNumber, undefined, details?.pullRequestUrl ?? row.pullRequestUrl, code, extraMetadata);
   await auditWriter(tx, auditFor(row, "REMEDIATION_EXECUTION_MANUAL_REVIEW_REQUIRED", {
     stage, code, artifactHash: row.artifactHash,
     commitSha: details?.commitSha ?? row.commitSha,
     branchName: details?.branchName ?? row.branchName,
     pullRequestNumber: details?.pullRequestNumber ?? row.pullRequestNumber,
-    pullRequestUrl: details?.pullRequestUrl ?? row.pullRequestUrl
+    pullRequestUrl: details?.pullRequestUrl ?? row.pullRequestUrl,
+    ...extraMetadata
   }));
   return true;
 }
@@ -1596,11 +1654,24 @@ function validIdentityUserId(value: string): boolean {
 }
 
 function validateOptionalDetails(details?: { readonly commitSha?: string; readonly branchName?: string;
-  readonly pullRequestNumber?: number; readonly pullRequestUrl?: string }): void {
+  readonly pullRequestNumber?: number; readonly pullRequestUrl?: string;
+  readonly httpStatus?: number; readonly githubRequestId?: string; readonly classification?: string; readonly validationSummary?: string }): void {
   if (details?.commitSha !== undefined && !SHA1.test(details.commitSha)) throw new RemediationExecutionPersistenceError("invalid_input");
   if (details?.branchName !== undefined && !BRANCH.test(details.branchName)) throw new RemediationExecutionPersistenceError("invalid_input");
   if (details?.pullRequestNumber !== undefined && (!Number.isSafeInteger(details.pullRequestNumber) || details.pullRequestNumber < 1 ||
       typeof details.pullRequestUrl !== "string" || !/^https:\/\/github\.com\/[^/]+\/[^/]+\/pull\/[1-9][0-9]*$/.test(details.pullRequestUrl))) {
+    throw new RemediationExecutionPersistenceError("invalid_input");
+  }
+  if (details?.httpStatus !== undefined && (!Number.isSafeInteger(details.httpStatus) || details.httpStatus < 100 || details.httpStatus > 599)) {
+    throw new RemediationExecutionPersistenceError("invalid_input");
+  }
+  if (details?.githubRequestId !== undefined && (typeof details.githubRequestId !== "string" || !/^[A-Za-z0-9._:-]{1,64}$/.test(details.githubRequestId))) {
+    throw new RemediationExecutionPersistenceError("invalid_input");
+  }
+  if (details?.classification !== undefined && (typeof details.classification !== "string" || !CODE.test(details.classification))) {
+    throw new RemediationExecutionPersistenceError("invalid_input");
+  }
+  if (details?.validationSummary !== undefined && (typeof details.validationSummary !== "string" || !/^[A-Za-z0-9_.:;-]{1,128}$/.test(details.validationSummary))) {
     throw new RemediationExecutionPersistenceError("invalid_input");
   }
 }

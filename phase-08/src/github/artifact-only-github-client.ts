@@ -50,6 +50,7 @@ export type ArtifactGitHubClientErrorCode =
   | "invalid_token"
   | "not_found"
   | "conflict"
+  | "validation_failed"
   | "repository_unavailable"
   | "unauthorized"
   | "forbidden"
@@ -61,15 +62,37 @@ export type ArtifactGitHubClientErrorCode =
   | "response_too_large"
   | "invalid_response";
 
+export type SafeGitHubValidationReasonCode =
+  | "draft_pr_unsupported"
+  | "pull_request_already_exists"
+  | "validation_failed";
+
+export interface ArtifactGitHubClientErrorMetadata {
+  readonly httpStatus?: number;
+  readonly githubRequestId?: string;
+  readonly safeReasonCode?: SafeGitHubValidationReasonCode;
+  readonly validationSummary?: string;
+}
+
 /** Errors contain fixed messages only; upstream bodies and credentials are discarded. */
 export class ArtifactGitHubClientError extends Error {
+  readonly httpStatus?: number;
+  readonly githubRequestId?: string;
+  readonly safeReasonCode?: SafeGitHubValidationReasonCode;
+  readonly validationSummary?: string;
+
   constructor(
     readonly code: ArtifactGitHubClientErrorCode,
     readonly retryAfterMs?: number,
-    readonly rejectionEvidence?: GitHubMutationRejectionEvidence
+    readonly rejectionEvidence?: GitHubMutationRejectionEvidence,
+    meta?: ArtifactGitHubClientErrorMetadata
   ) {
     super(messageFor(code));
     this.name = "ArtifactGitHubClientError";
+    this.httpStatus = meta?.httpStatus;
+    this.githubRequestId = meta?.githubRequestId;
+    this.safeReasonCode = meta?.safeReasonCode;
+    this.validationSummary = meta?.validationSummary;
   }
 }
 
@@ -79,6 +102,7 @@ function messageFor(code: ArtifactGitHubClientErrorCode): string {
     case "invalid_token": return "A valid repository-scoped GitHub token is required.";
     case "not_found": return "The GitHub resource was not found or is inaccessible.";
     case "conflict": return "The GitHub resource conflicts with the requested immutable state.";
+    case "validation_failed": return "GitHub rejected the repository request due to a validation failure.";
     case "repository_unavailable": return "The bound GitHub repository is unavailable for writes.";
     case "unauthorized": return "GitHub rejected the repository token.";
     case "forbidden": return "The GitHub App installation lacks access or permission.";
@@ -169,6 +193,7 @@ export interface DraftPullRequestInput {
   readonly base: string;
   readonly title: string;
   readonly body: string;
+  readonly draft?: boolean;
 }
 
 const resolvedRepositories = new WeakMap<object, { client: object; id: string }>();
@@ -499,8 +524,9 @@ export class ArtifactOnlyGitHubClient {
     this.assertPermission("pull_requests", "write");
     if (!validBranch(input?.head) || !validBranch(input?.base) || !validPullRequestText(input?.title, 1, 200) ||
         !validPullRequestText(input?.body, 1, 20_000)) throw new ArtifactGitHubClientError("invalid_input");
+    const draft = input.draft ?? true;
     const response = await this.requestJson("POST", `${this.repoPath(repository)}/pulls`, {
-      head: input.head, base: input.base, title: input.title, body: input.body, draft: true
+      head: input.head, base: input.base, title: input.title, body: input.body, draft
     }, signal, correlation);
     const pr = parsePullRequest(response.value, response.raw, [], repository);
     if (!pr) throw new ArtifactGitHubClientError("invalid_response");
@@ -637,35 +663,47 @@ export class ArtifactOnlyGitHubClient {
         throw new ArtifactGitHubClientError("network_failure");
       }
       if (!response.ok) {
+        const githubRequestId = sanitizeGitHubRequestId(response.headers.get("x-github-request-id"));
         if (response.status === 429) {
           const retryAfterMs = parseRetryAfter(response.headers.get("retry-after"), this.#now(), this.#maxRetryAfterMs);
           if (!correlation) {
             cancelResponseBody(response);
-            throw new ArtifactGitHubClientError("rate_limited", retryAfterMs);
+            throw new ArtifactGitHubClientError("rate_limited", retryAfterMs, undefined, { httpStatus: 429, githubRequestId });
           }
           const completedBody = await readCompletedErrorBody(response, controller.signal, () => abortReason ?? "timeout");
           const evidence = correlation && completedBody
             ? createMutationRejectionEvidence(correlation, "primary_rate_limit", retryAfterMs) : undefined;
-          throw new ArtifactGitHubClientError("rate_limited", retryAfterMs, evidence);
+          throw new ArtifactGitHubClientError("rate_limited", retryAfterMs, evidence, { httpStatus: 429, githubRequestId });
         }
         if (response.status === 403) {
           const retryAfterMs = parseRetryAfter(response.headers.get("retry-after"), this.#now(), this.#maxRetryAfterMs);
           if (!correlation && retryAfterMs !== undefined) {
             cancelResponseBody(response);
-            throw new ArtifactGitHubClientError("rate_limited", retryAfterMs);
+            throw new ArtifactGitHubClientError("rate_limited", retryAfterMs, undefined, { httpStatus: 403, githubRequestId });
           }
           const body = await readRateLimitErrorSnippet(response, controller.signal, () => abortReason ?? "timeout");
           const isSecondaryRateLimit = !!body && isSecondaryRateLimitMessage(body.text);
           if (isSecondaryRateLimit) {
             const evidence = correlation && body?.complete && body.jsonObject
               ? createMutationRejectionEvidence(correlation, "secondary_rate_limit", retryAfterMs) : undefined;
-            throw new ArtifactGitHubClientError("rate_limited", retryAfterMs, evidence);
+            throw new ArtifactGitHubClientError("rate_limited", retryAfterMs, evidence, { httpStatus: 403, githubRequestId });
           }
-          if (retryAfterMs !== undefined) throw new ArtifactGitHubClientError("rate_limited", retryAfterMs);
-          throw new ArtifactGitHubClientError("forbidden");
+          if (retryAfterMs !== undefined) throw new ArtifactGitHubClientError("rate_limited", retryAfterMs, undefined, { httpStatus: 403, githubRequestId });
+          throw new ArtifactGitHubClientError("forbidden", undefined, undefined, { httpStatus: 403, githubRequestId });
+        }
+        if (response.status === 422) {
+          const body = await readRateLimitErrorSnippet(response, controller.signal, () => abortReason ?? "timeout");
+          const safeReasonCode = classifyValidationFailure(body?.text);
+          const validationSummary = sanitizeValidationSummary(body?.text);
+          throw new ArtifactGitHubClientError("validation_failed", undefined, undefined, {
+            httpStatus: 422,
+            githubRequestId,
+            safeReasonCode,
+            ...(validationSummary ? { validationSummary } : {})
+          });
         }
         cancelResponseBody(response);
-        throw statusError(response.status);
+        throw statusError(response.status, githubRequestId);
       }
       const bytes = await readBoundedBody(response, MAX_RESPONSE_BYTES, controller.signal, () => abortReason ?? "timeout");
       let raw: string;
@@ -736,13 +774,54 @@ function decodeCanonicalBase64(value: string): Uint8Array | undefined {
   return bytes.toString("base64") === value ? new Uint8Array(bytes) : undefined;
 }
 
-function statusError(status: number): ArtifactGitHubClientError {
-  if (status === 401) return new ArtifactGitHubClientError("unauthorized");
-  if (status === 403) return new ArtifactGitHubClientError("forbidden");
-  if (status === 404) return new ArtifactGitHubClientError("not_found");
-  if (status === 429) return new ArtifactGitHubClientError("rate_limited");
-  if (status === 409 || status === 422) return new ArtifactGitHubClientError("conflict");
-  return new ArtifactGitHubClientError(status >= 500 ? "upstream_failure" : "upstream_failure");
+function sanitizeGitHubRequestId(raw: string | null): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  return /^[A-Za-z0-9:_-]{1,64}$/.test(trimmed) ? trimmed : undefined;
+}
+
+function classifyValidationFailure(text: string | undefined): SafeGitHubValidationReasonCode {
+  if (!text) return "validation_failed";
+  if (/draft/i.test(text) && /(?:not supported|unsupported|cannot be|not enabled|plan)/i.test(text)) {
+    return "draft_pr_unsupported";
+  }
+  if (/pull request already exists/i.test(text)) {
+    return "pull_request_already_exists";
+  }
+  return "validation_failed";
+}
+
+function sanitizeValidationSummary(text: string | undefined): string | undefined {
+  if (!text) return undefined;
+  try {
+    const parsed = asRecord(JSON.parse(text));
+    const rawErrors = Array.isArray(parsed?.errors) ? parsed.errors.slice(0, 5) : [];
+    const tokens: string[] = [];
+    const safeIdent = /^[A-Za-z0-9_.-]{1,32}$/;
+    for (const item of rawErrors) {
+      const entry = asRecord(item);
+      const resource = typeof entry?.resource === "string" && safeIdent.test(entry.resource) ? entry.resource : "unknown";
+      const field = typeof entry?.field === "string" && safeIdent.test(entry.field) ? entry.field : "unknown";
+      const code = typeof entry?.code === "string" && safeIdent.test(entry.code) ? entry.code : "unknown";
+      tokens.push(`${resource}.${field}:${code}`);
+    }
+    if (tokens.length === 0) return undefined;
+    const joined = tokens.join(";").slice(0, 128);
+    return /^[A-Za-z0-9_.:;-]{1,128}$/.test(joined) ? joined : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function statusError(status: number, githubRequestId?: string): ArtifactGitHubClientError {
+  const meta = { httpStatus: status, githubRequestId };
+  if (status === 401) return new ArtifactGitHubClientError("unauthorized", undefined, undefined, meta);
+  if (status === 403) return new ArtifactGitHubClientError("forbidden", undefined, undefined, meta);
+  if (status === 404) return new ArtifactGitHubClientError("not_found", undefined, undefined, meta);
+  if (status === 429) return new ArtifactGitHubClientError("rate_limited", undefined, undefined, meta);
+  if (status === 409) return new ArtifactGitHubClientError("conflict", undefined, undefined, meta);
+  if (status === 422) return new ArtifactGitHubClientError("validation_failed", undefined, undefined, { ...meta, safeReasonCode: "validation_failed" });
+  return new ArtifactGitHubClientError("upstream_failure", undefined, undefined, meta);
 }
 
 function isSupportedPermissionProfile(value: unknown): value is GitHubInstallationPermissions {

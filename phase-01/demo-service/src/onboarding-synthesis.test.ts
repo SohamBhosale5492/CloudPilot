@@ -364,3 +364,54 @@ test("classifies init containers as infrastructure, does not mark monitoring inf
   assert.equal(orderMetricRec.metricConfig?.route, "/orders");
   assert.equal(orderMetricRec.metricConfig?.method, "POST");
 });
+
+test("associates custom business counters with call-site route/method and marks ambiguous fallbacks as needing confirmation", async () => {
+  const plan = await synthesizeRepositoryOnboarding([
+    {
+      path: "docker-compose.yml",
+      content: [
+        "services:",
+        "  order-service:",
+        "    build: ./order-service",
+        "    ports:",
+        "      - \"127.0.0.1:4002:4002\""
+      ].join("\n")
+    },
+    {
+      path: "order-service/package.json",
+      content: JSON.stringify({ name: "order-service", dependencies: { express: "^4.19.2", "prom-client": "^15.0.0" } })
+    },
+    {
+      path: "order-service/src/metrics.ts",
+      content: [
+        "import client from 'prom-client';",
+        "const ordersPlacedCounter = new client.Counter({ name: 'store_orders_placed_total', help: 'orders', labelNames: ['service', 'route', 'method', 'status'] });",
+        "const ambiguousCounter = new client.Counter({ name: 'order_events_total', help: 'events', labelNames: ['service', 'route', 'method'] });",
+        "export function recordOrderPlaced() {",
+        "  ordersPlacedCounter.inc({ service: 'order-service', route: '/orders', method: 'POST', status: 'success' });",
+        "}",
+        "export { ambiguousCounter };"
+      ].join("\n")
+    },
+    {
+      path: "order-service/src/routes.ts",
+      content: [
+        "import express from 'express';",
+        "const app = express();",
+        "app.get('/orders', (_req, res) => res.json([]));",
+        "app.post('/orders', (_req, res) => res.status(201).json({}));"
+      ].join("\n")
+    }
+  ]);
+
+  const placedRec = plan.recommendations.find((r) => r.requirement.signal === "metric" && r.requirement.metricName === "store_orders_placed_total");
+  assert.ok(placedRec);
+  assert.equal(placedRec.metricConfig?.route, "/orders");
+  assert.equal(placedRec.metricConfig?.method, "POST");
+  assert.equal(placedRec.selectedByDefault, true);
+
+  const ambiguousRec = plan.recommendations.find((r) => r.requirement.signal === "metric" && r.requirement.metricName === "order_events_total");
+  assert.ok(ambiguousRec);
+  assert.equal(ambiguousRec.confidence, "needs_input");
+  assert.equal(ambiguousRec.selectedByDefault, false);
+});

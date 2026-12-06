@@ -217,9 +217,23 @@ export class RemediationProposalApiRoutes implements AuthenticatedRouteExtension
         let body: unknown;
         try { body = await context.parseJsonBody(); }
         catch { context.sendJson(400, { error: "Invalid JSON request body." }); return true; }
-        if (!body || typeof body !== "object" || Array.isArray(body) || Object.keys(body).length !== 0) {
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
           context.sendJson(400, { error: "Artifact preparation does not accept caller-supplied execution data." });
           return true;
+        }
+        const record = body as Record<string, unknown>;
+        const keys = Object.keys(record);
+        if (keys.some((k) => k !== "pullRequestMode")) {
+          context.sendJson(400, { error: "Artifact preparation does not accept caller-supplied execution data." });
+          return true;
+        }
+        let pullRequestMode: "regular" | "draft" | undefined;
+        if (Object.hasOwn(record, "pullRequestMode")) {
+          if (record.pullRequestMode !== "regular" && record.pullRequestMode !== "draft") {
+            context.sendJson(400, { error: "pullRequestMode must be 'regular' or 'draft'." });
+            return true;
+          }
+          pullRequestMode = record.pullRequestMode;
         }
         const result = await this.artifactPreparation.prepare({
           tenantId: context.identity.tenantId,
@@ -228,7 +242,8 @@ export class RemediationProposalApiRoutes implements AuthenticatedRouteExtension
             context.identity,
             this.options.expectedIssuer,
             this.options.acceptedIssuers
-          )
+          ),
+          ...(pullRequestMode !== undefined ? { pullRequestMode } : {})
         });
         context.sendJson(200, { artifactHash: result.artifactHash, replayed: result.replayed });
       } else {

@@ -29,8 +29,9 @@ describe("structured requirement changes", () => {
       serviceName: "order-service", route: "/orders", method: "POST", minimumCount: 1, maxEvidenceAgeMs: 300000,
     });
   });
-  it("rejects duplicate IDs and invalid selectors", () => {
+  it("rejects duplicate IDs, semantic duplicates, and invalid selectors", () => {
     expect(() => buildRequirementChange(model, {}, { ...draft, id: "existing-health" })).toThrow("already exists");
+    expect(() => buildRequirementChange(model, {}, { ...draft, id: "dup-health", signal: "health", serviceName: "", endpoint: "/ready" })).toThrow("equivalent requirement");
     expect(() => buildRequirementChange(model, {}, { ...draft, route: "orders" })).toThrow();
     expect(() => buildRequirementChange(model, {}, { ...draft, method: "WRONG" })).toThrow();
   });
@@ -47,6 +48,8 @@ describe("structured requirement changes", () => {
     api.saveProjectExpectedModel.mockResolvedValue(undefined);
     const saved = vi.fn();
     render(<RequirementEditor projectId="project-1" model={model} targetConfig={target} canUpdate onSaved={saved} />);
+    expect(screen.queryByLabelText("Requirement ID")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Add custom requirement" }));
     fireEvent.change(screen.getByLabelText("Requirement ID"), { target: { value: draft.id } });
     fireEvent.change(screen.getByLabelText("Prometheus metric name"), { target: { value: draft.metricName } });
     fireEvent.change(screen.getByLabelText("Service label value"), { target: { value: draft.serviceName } });

@@ -19,6 +19,30 @@ describe("API client", () => {
     ]);
   });
 
+  it("uses bounded 60000ms timeouts for recovery replacement, artifact preparation, and approval", async () => {
+    const requests: Array<{ url: string; timeout: unknown }> = [];
+    const adapter: AxiosAdapter = async (config) => ({
+      data: config.url?.endsWith("prepare-artifact")
+        ? { artifactHash: "b".repeat(64), replayed: false }
+        : config.url?.endsWith("/approve")
+          ? { remediationId: "recovery-1", approvalState: "approved", status: "pending" }
+          : { proposal: { id: "recovery-1" }, replayed: false },
+      status: 200,
+      statusText: "OK",
+      headers: {},
+      config: (requests.push({ url: config.url ?? "", timeout: config.timeout }), config)
+    });
+    const api = new CloudPilotApi(createApiClient("/", async () => "token", adapter));
+    await api.createReplacementRemediation("proposal-1");
+    await api.prepareRemediationArtifact("recovery-1", "regular");
+    await api.decideRemediationProposal("recovery-1", "approve");
+    expect(requests).toEqual([
+      { url: "/api/v1/remediation-proposals/proposal-1/replacement", timeout: 60_000 },
+      { url: "/api/v1/remediation-proposals/recovery-1/prepare-artifact", timeout: 60_000 },
+      { url: "/api/v1/remediation-proposals/recovery-1/approve", timeout: 60_000 }
+    ]);
+  });
+
   it("acquires a bearer token for each request without storing it in the client", async () => {
     const getToken = vi.fn(async () => "mock-access-token");
     let sentAuthorization: unknown;

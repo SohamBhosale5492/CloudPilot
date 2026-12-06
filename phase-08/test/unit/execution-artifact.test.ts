@@ -162,3 +162,31 @@ test("artifact creation rejects an unexpected immutable repository or non-regula
     scope, finding, snapshot: { ...snapshot, file: { ...snapshot.file, isRegularFile: false } }
   }));
 });
+
+test("execution artifact seals resumePullRequest target and rejects tampering", () => {
+  const resumeTarget = {
+    branchName: "cloudpilot/remediation/f6f26697f0d73b7b7c9659a3d4419eeca6fff807",
+    commitSha: "81cc55b66ea4ed56275d4a9c9b4ee11318dbf1d7"
+  };
+  const sealed = renderExecutionArtifact({
+    scope,
+    finding,
+    snapshot,
+    pullRequestMode: "regular",
+    resumePullRequest: resumeTarget
+  });
+  assert.deepEqual(sealed.artifact.resumePullRequest, resumeTarget);
+  assert.equal(verifyExecutionArtifact(sealed.artifact, sealed.artifactHash, scope), true);
+
+  // Tampering with branchName or commitSha invalidates artifact hash verification
+  const tamperedBranch = {
+    ...sealed.artifact,
+    resumePullRequest: { ...resumeTarget, branchName: "cloudpilot/remediation/" + "0".repeat(40) }
+  };
+  assert.equal(verifyExecutionArtifact(tamperedBranch, sealed.artifactHash, scope), false);
+  const tamperedCommit = {
+    ...sealed.artifact,
+    resumePullRequest: { ...resumeTarget, commitSha: "e".repeat(40) }
+  };
+  assert.equal(verifyExecutionArtifact(tamperedCommit, sealed.artifactHash, scope), false);
+});

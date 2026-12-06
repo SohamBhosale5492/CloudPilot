@@ -139,7 +139,7 @@ export interface RemediationProposal {
   approvedAt: string | null;
   rejectedByIdentityUserId: string | null;
   rejectedAt: string | null;
-  executionArtifact: { artifactHash: string; filePath: string; baseRef: string; baseCommitSha: string; operation?: "create" | "update"; diffPreview?: { format: "unified"; filePath: string; operation: "create" | "update"; addedLines: number; removedLines: number; unifiedDiff: string; truncated: boolean } } | null;
+  executionArtifact: { artifactHash: string; filePath: string; baseRef: string; baseCommitSha: string; operation?: "create" | "update"; pullRequestMode?: "regular" | "draft"; resumePullRequest?: { branchName: string; commitSha: string }; diffPreview?: { format: "unified"; filePath: string; operation: "create" | "update"; addedLines: number; removedLines: number; unifiedDiff: string; truncated: boolean } } | null;
   approvedArtifactHash: string | null;
   invalidatedAt: string | null;
   invalidationReason?: string | null;

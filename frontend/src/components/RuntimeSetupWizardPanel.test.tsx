@@ -1,5 +1,5 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RuntimeSetupWizardPanel } from "./RuntimeSetupWizardPanel";
 
 const api = {
@@ -17,6 +17,9 @@ const api = {
 vi.mock("../api/ApiProvider", () => ({ useApi: () => api }));
 
 describe("RuntimeSetupWizardPanel", () => {
+  afterEach(() => {
+    cleanup();
+  });
   beforeEach(() => {
     vi.clearAllMocks();
     api.getProjectRuntimeSetup.mockResolvedValue({
@@ -105,6 +108,7 @@ describe("RuntimeSetupWizardPanel", () => {
 
     render(<RuntimeSetupWizardPanel projectId="p1" existingTargetConfig={{}} existingExpectedModel={null} canUpdate onSaved={() => undefined} />);
 
+    await waitFor(() => expect(api.getProjectRuntimeSetup).toHaveBeenCalled());
     fireEvent.change(screen.getByLabelText("Step B — Connection method"), { target: { value: "connector" } });
     fireEvent.click(screen.getByRole("button", { name: "Enroll private connector" }));
 
@@ -113,5 +117,43 @@ describe("RuntimeSetupWizardPanel", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Revoke" }));
     await waitFor(() => expect(screen.getByText("Revoked")).toBeInTheDocument());
+  });
+
+  it("does not render a misleading five-signal overview and supports discovered per-service health URLs", async () => {
+    api.getLatestProjectDiscovery.mockResolvedValue({
+      discoveredAt: "2026-12-06T17:00:00Z",
+      freshness: { state: "up_to_date", reason: "ok" },
+      snapshot: {
+        services: [
+          {
+            id: "compose:api-gateway",
+            name: "api-gateway",
+            role: "application",
+            portBindings: [{ targetPort: 4000, publishedPort: 4000 }],
+            observabilityAssessment: {}
+          },
+          {
+            id: "compose:order-service",
+            name: "order-service",
+            role: "application",
+            portBindings: [{ targetPort: 4002, publishedPort: 4002 }],
+            observabilityAssessment: {}
+          }
+        ]
+      }
+    });
+    api.saveProjectTargetConfig.mockResolvedValue(undefined);
+    api.testProjectRuntimeConnections.mockResolvedValue({ results: {} });
+
+    render(<RuntimeSetupWizardPanel projectId="p1" existingTargetConfig={{}} existingExpectedModel={null} canUpdate onSaved={() => undefined} />);
+
+    expect(screen.queryByText("Five-signal runtime readiness overview")).not.toBeInTheDocument();
+    const orderBtn = await screen.findByRole("button", { name: "Use order-service (http://127.0.0.1:4002)" });
+    fireEvent.click(orderBtn);
+    fireEvent.click(screen.getByRole("button", { name: "Save targets & test connections" }));
+
+    await waitFor(() => expect(api.saveProjectTargetConfig).toHaveBeenCalledWith("p1", expect.objectContaining({
+      serviceHealthUrls: { "order-service": "http://127.0.0.1:4002" }
+    })));
   });
 });

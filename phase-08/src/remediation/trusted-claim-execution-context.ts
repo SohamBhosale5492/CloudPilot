@@ -2,7 +2,7 @@ import { Prisma, PrismaClient } from "@prisma/client";
 import type { RemediationLease } from "../jobs/remediation-repo.js";
 import { hasOrganizationPermission } from "../organizations/permissions.js";
 import { verifyPlanSnapshotIntegrity } from "../api/remediation-proposal-repo.js";
-import { verifyExecutionArtifact, type RemediationExecutionArtifact } from "./execution-artifact.js";
+import { resolveArtifactPullRequestMode, verifyExecutionArtifact, type PullRequestDeliveryMode, type RemediationExecutionArtifact } from "./execution-artifact.js";
 import { remediationBranchName, replacementReview } from "./remediation-attempt-identity.js";
 import {
   lockActiveBindingInstallation,
@@ -36,6 +36,7 @@ export interface TrustedClaimExecutionContext {
   readonly baseRef: string;
   readonly baseCommitSha: string;
   readonly predecessorBranch?: string;
+  readonly resumePullRequest?: Readonly<{ branchName: string; commitSha: string }>;
   readonly artifactHash: string;
   readonly filePath: string;
   readonly operation: "create" | "update";
@@ -46,6 +47,7 @@ export interface TrustedClaimExecutionContext {
   readonly originalMode: "100644" | null;
   readonly originalFileType: "blob" | null;
   readonly renderedContentSha256: string;
+  readonly pullRequestMode: PullRequestDeliveryMode;
   /** Returns a copy; mutations by a caller cannot alter the retained bytes. */
   readonly renderedBytes: Uint8Array;
   readonly lease: Readonly<{
@@ -284,6 +286,24 @@ export class TrustedClaimExecutionContextService {
     const artifact = r.executionArtifact as RemediationExecutionArtifact;
     const review = replacementReview(r.planSnapshot);
     if (review && (review.baseRef !== artifact.baseRef || review.baseCommitSha !== artifact.baseCommitSha)) return null;
+    if (artifact.resumePullRequest) {
+      if (!review?.resumePullRequest ||
+          review.proposalId === r.id ||
+          review.resumePullRequest.branchName !== artifact.resumePullRequest.branchName ||
+          review.resumePullRequest.commitSha !== artifact.resumePullRequest.commitSha ||
+          !/^cloudpilot\/remediation\/[0-9a-f]{40}$/.test(review.resumePullRequest.branchName) ||
+          !/^[0-9a-f]{40}$/.test(review.resumePullRequest.commitSha)) {
+        return null;
+      }
+    } else if (review?.resumePullRequest) {
+      return null;
+    }
+    const resumePullRequest = artifact.resumePullRequest
+      ? Object.freeze({
+          branchName: artifact.resumePullRequest.branchName,
+          commitSha: artifact.resumePullRequest.commitSha
+        })
+      : undefined;
     const bytes = Buffer.from(artifact.renderedContent, "utf8");
     const leaseExpiry = state.remediation.leaseExpiresAt;
     if (!(leaseExpiry instanceof Date) || !Number.isFinite(leaseExpiry.getTime())) return null;
@@ -300,12 +320,14 @@ export class TrustedClaimExecutionContextService {
       githubRepositoryId: binding.githubRepositoryId.toString(),
       repositoryOwner: binding.ownerLogin, repositoryName: binding.repositoryName,
       baseRef: artifact.baseRef, baseCommitSha: artifact.baseCommitSha, artifactHash: r.executionArtifactHash,
-      ...(review ? { predecessorBranch: remediationBranchName(review.proposalId, review.artifactHash) } : {}),
+      ...(review && !review.resumePullRequest ? { predecessorBranch: remediationBranchName(review.proposalId, review.artifactHash) } : {}),
+      ...(resumePullRequest ? { resumePullRequest } : {}),
       filePath: artifact.filePath, operation: artifact.operation, mode: artifact.renderedMode,
       originalContentBase64: artifact.originalContentBase64,
       originalBlobSha: artifact.originalBlobSha, originalContentSha256: artifact.originalContentSha256,
       originalMode: artifact.originalMode, originalFileType: artifact.originalFileType,
       renderedContentSha256: artifact.renderedContentSha256,
+      pullRequestMode: resolveArtifactPullRequestMode(artifact),
       get renderedBytes(): Uint8Array { return new Uint8Array(bytes); },
       lease: leaseIdentity
     }) as TrustedClaimExecutionContext;

@@ -294,6 +294,52 @@ function detectPromClientCounters(files: readonly SourceSnapshotFile[]): PromCli
   return results;
 }
 
+function detectMetricCallSiteSelectors(
+  files: readonly SourceSnapshotFile[],
+  metricName: string
+): { route?: string; method?: string } | null {
+  const escapedMetric = metricName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const varBindRegex = new RegExp(
+    `(?:const|let|var)\\s+([A-Za-z_$][A-Za-z0-9_$]*)\\s*=\\s*(?:new\\s+(?:[A-Za-z0-9_]+\\.)?Counter\\s*\\(\\s*\\{[^}]{0,400}?\\bname\\s*:\\s*["'\`]${escapedMetric}["'\`]|(?:[A-Za-z0-9_]+\\.)?getSingleMetric\\s*\\(\\s*["'\`]${escapedMetric}["'\`]\\s*\\))`,
+    "g"
+  );
+  const assignBindRegex = new RegExp(
+    `\\b([A-Za-z_$][A-Za-z0-9_$]*)\\s*=\\s*(?:existing[A-Za-z0-9_$]*|new\\s+(?:[A-Za-z0-9_]+\\.)?Counter\\s*\\(\\s*\\{[^}]{0,400}?\\bname\\s*:\\s*["'\`]${escapedMetric}["'\`])`,
+    "g"
+  );
+  for (const file of files) {
+    if (!/\.(?:ts|js|mjs|cjs)$/i.test(file.path)) continue;
+    if (!file.content.includes(metricName)) continue;
+    const varNames = new Set<string>();
+    let match: RegExpExecArray | null;
+    varBindRegex.lastIndex = 0;
+    while ((match = varBindRegex.exec(file.content)) !== null) {
+      if (match[1]) varNames.add(match[1]);
+    }
+    assignBindRegex.lastIndex = 0;
+    while ((match = assignBindRegex.exec(file.content)) !== null) {
+      if (match[1]) varNames.add(match[1]);
+    }
+    for (const varName of varNames) {
+      const escapedVar = varName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const incRegex = new RegExp(`\\b${escapedVar}\\.(?:inc|observe)\\s*\\(\\s*\\{([\\s\\S]{0,300}?)\\}`, "g");
+      let incMatch: RegExpExecArray | null;
+      while ((incMatch = incRegex.exec(file.content)) !== null) {
+        const body = incMatch[1] ?? "";
+        const routeMatch = /\broute\s*:\s*["'`]([^"'`]+)["'`]/.exec(body);
+        const methodMatch = /\bmethod\s*:\s*["'`](GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)["'`]/i.exec(body);
+        if (routeMatch || methodMatch) {
+          return {
+            route: routeMatch?.[1],
+            method: methodMatch?.[1]?.toUpperCase()
+          };
+        }
+      }
+    }
+  }
+  return null;
+}
+
 interface ConfigMetricDecl {
   id: string;
   metricName: string;
@@ -790,12 +836,20 @@ export async function synthesizeRepositoryOnboarding(files: readonly SourceSnaps
         m.metricName === decl.metricName &&
         (!m.serviceName || m.serviceName === serviceName)
       );
+      const callSiteMatch = detectMetricCallSiteSelectors(svcSourceFiles, decl.metricName);
       const isHttpMetric = /http.*requests/i.test(decl.metricName);
+      const writeMetricHint = /(?:placed|created|submitted|updated|deleted|completed|failed|processed|checkout|payment)/i.test(decl.metricName);
+      const candidateNonHealth = isHttpMetric
+        ? (primaryRoute ? [primaryRoute] : [])
+        : nonHealthRoutes.filter((r) => (decl.metricName.includes("order") ? r.path.includes("order") : true));
       const matchedNonHealthRoute = isHttpMetric
         ? primaryRoute
-        : nonHealthRoutes.find((r) => decl.metricName.includes("order") ? r.path.includes("order") : true);
-      const inferredRoute = cfgMatch?.route ?? matchedNonHealthRoute?.path;
-      const inferredMethod = cfgMatch?.method ?? matchedNonHealthRoute?.method ?? "GET";
+        : (writeMetricHint
+          ? candidateNonHealth.find((r) => r.method === "POST" || r.method === "PUT" || r.method === "PATCH") ?? candidateNonHealth[0]
+          : candidateNonHealth[0]);
+      const inferredRoute = cfgMatch?.route ?? callSiteMatch?.route ?? matchedNonHealthRoute?.path;
+      const inferredMethod = cfgMatch?.method ?? callSiteMatch?.method ?? matchedNonHealthRoute?.method ?? "GET";
+      const ambiguousFallback = !cfgMatch?.route && !callSiteMatch?.route && !isHttpMetric && candidateNonHealth.length > 1;
       const recId = allocId(cfgMatch?.id ?? `${serviceName}-${decl.metricName}`);
       const dims = decl.labels.length > 0 ? decl.labels : (cfgMatch?.labels ?? ["service", "method", "route"]);
       const metricReq: ExpectedMetricRequirement = {
@@ -827,14 +881,16 @@ export async function synthesizeRepositoryOnboarding(files: readonly SourceSnaps
         rationale: decl.configGated
           ? `Detected configuration-gated metric "${decl.metricName}" in ${serviceName} source.`
           : `Detected prom-client counter "${decl.metricName}" in ${serviceName} source.`,
-        confidence: hasRoute ? (decl.configGated ? "medium" : "high") : "needs_input",
-        selectedByDefault: hasRoute,
+        confidence: !hasRoute || ambiguousFallback ? "needs_input" : (decl.configGated ? "medium" : "high"),
+        selectedByDefault: hasRoute && !ambiguousFallback,
         requirement: metricReq,
         metricConfig,
         evidence: [decl.evidence, ...(cfgMatch ? [cfgMatch.evidence] : [])],
-        humanInputsNeeded: hasRoute
-          ? ["Confirm minimum activity threshold (increase over 300s scan window)."]
-          : ["Specify the target route and HTTP method for this metric."]
+        humanInputsNeeded: !hasRoute
+          ? ["Specify the target route and HTTP method for this metric."]
+          : ambiguousFallback
+            ? ["Confirm the target route and HTTP method (multiple matching routes were discovered)."]
+            : ["Confirm minimum activity threshold (increase over 300s scan window)."]
       });
       aggregatedRequirements.push(metricReq);
       if (metricConfig) suggestedMetricConfigs[recId] = metricConfig;

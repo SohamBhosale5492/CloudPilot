@@ -410,3 +410,97 @@ test("authorized snapshot reader supports both config/observability/logging.yaml
     assert.equal(snapshot.file.fileType, "blob");
   }
 });
+
+test("resumable branch snapshot verifies branch ref, zero PRs across all states, base parent, and exact commit diff", async () => {
+  const { createHash } = await import("node:crypto");
+  const resumeBranch = "cloudpilot/remediation/" + "e".repeat(40);
+  const resumeCommitSha = "d".repeat(40);
+  const resumeTreeRoot = "1".repeat(40);
+  const resumeConfigTree = "2".repeat(40);
+  const resumeObsTree = "3".repeat(40);
+  const renderedText = "metrics: [updated]\n";
+  const renderedBytes = Buffer.from(renderedText, "utf8");
+  const renderedBlobSha = gitBlobSha(renderedBytes);
+  const renderedSha256 = createHash("sha256").update(renderedBytes).digest("hex");
+
+  function makeResumeReader(opts: {
+    refSha?: string | null;
+    pulls?: Array<{ number: number; state: string }>;
+    commitParentSha?: string;
+    extraFileInTree?: boolean;
+    blobContent?: string;
+  } = {}) {
+    const db = authorizedDb();
+    const actualRefSha = opts.refSha === undefined ? resumeCommitSha : opts.refSha;
+    const actualParent = opts.commitParentSha ?? commitSha;
+    const actualBlob = Buffer.from(opts.blobContent ?? renderedText, "utf8");
+    const actualBlobSha = gitBlobSha(actualBlob);
+    const fetcher = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/app/installations/")) return tokenResponse({ contents: "read", metadata: "read", pull_requests: "read" });
+      if (url.endsWith(`/repositories/${repoId}`)) return new Response(JSON.stringify({ id: Number(repoId), name: "sample", owner: { login: "octo" }, default_branch: "main" }));
+      if (url.includes("/commits/main")) return new Response(JSON.stringify({ sha: commitSha, commit: { tree: { sha: rootTree } } }));
+      if (url.endsWith(`/git/trees/${rootTree}`)) return new Response(JSON.stringify({ tree: [{ path: "config", mode: "040000", type: "tree", sha: configTree }] }));
+      if (url.endsWith(`/git/trees/${configTree}`)) return new Response(JSON.stringify({ tree: [{ path: "observability", mode: "040000", type: "tree", sha: observabilityTree }] }));
+      if (url.endsWith(`/git/trees/${observabilityTree}`)) return new Response(JSON.stringify({ tree: [{ path: "metrics.yaml", mode: "100644", type: "blob", sha: blobSha }] }));
+      if (url.endsWith(`/git/blobs/${blobSha}`)) return new Response(JSON.stringify({ sha: blobSha, encoding: "base64", size: bytes.length, content: bytes.toString("base64") }));
+      if (url.includes("/git/matching-refs/heads/")) {
+        return new Response(JSON.stringify(actualRefSha ? [{ ref: `refs/heads/${resumeBranch}`, object: { sha: actualRefSha } }] : []));
+      }
+      if (url.includes("/pulls?")) {
+        return new Response(JSON.stringify(opts.pulls ?? []));
+      }
+      if (url.endsWith(`/git/commits/${resumeCommitSha}`)) {
+        return new Response(JSON.stringify({ sha: resumeCommitSha, tree: { sha: resumeTreeRoot }, parents: [{ sha: actualParent }] }));
+      }
+      if (url.endsWith(`/git/trees/${resumeTreeRoot}`)) return new Response(JSON.stringify({ tree: [{ path: "config", mode: "040000", type: "tree", sha: resumeConfigTree }] }));
+      if (url.endsWith(`/git/trees/${resumeConfigTree}`)) return new Response(JSON.stringify({ tree: [{ path: "observability", mode: "040000", type: "tree", sha: resumeObsTree }] }));
+      if (url.endsWith(`/git/trees/${resumeObsTree}`)) {
+        return new Response(JSON.stringify({
+          tree: [
+            { path: "metrics.yaml", mode: "100644", type: "blob", sha: actualBlobSha },
+            ...(opts.extraFileInTree ? [{ path: "extra.yaml", mode: "100644", type: "blob", sha: blobSha }] : [])
+          ]
+        }));
+      }
+      if (url.endsWith(`/git/blobs/${actualBlobSha}`)) {
+        return new Response(JSON.stringify({ sha: actualBlobSha, encoding: "base64", size: actualBlob.byteLength, content: actualBlob.toString("base64") }));
+      }
+      throw new Error(`unexpected URL ${url}`);
+    }) as typeof fetch;
+    return new GitHubTrustedRepositorySnapshotReader(db.prisma, new ContentsReadInstallationTokenService(appCredentials(), fetcher), fetcher);
+  }
+
+  const valid = await makeResumeReader().readSnapshot(request({
+    requireResumableBranch: {
+      branchName: resumeBranch,
+      commitSha: resumeCommitSha,
+      expectedBaseCommitSha: commitSha,
+      expectedRenderedContentSha256: renderedSha256
+    }
+  }));
+  assert.equal(valid.baseCommitSha, commitSha);
+  void renderedBlobSha;
+
+  for (const opts of [
+    { refSha: null },
+    { refSha: "f".repeat(40) },
+    { pulls: [{ number: 10, state: "open" }] },
+    { pulls: [{ number: 11, state: "closed" }] },
+    { commitParentSha: "9".repeat(40) },
+    { extraFileInTree: true },
+    { blobContent: "metrics: [tampered]\n" }
+  ]) {
+    await assert.rejects(
+      makeResumeReader(opts).readSnapshot(request({
+        requireResumableBranch: {
+          branchName: resumeBranch,
+          commitSha: resumeCommitSha,
+          expectedBaseCommitSha: commitSha,
+          expectedRenderedContentSha256: renderedSha256
+        }
+      })),
+      (err: unknown) => err instanceof RepositorySnapshotError && err.code === "binding_changed"
+    );
+  }
+});

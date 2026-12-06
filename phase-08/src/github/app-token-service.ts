@@ -23,8 +23,9 @@ export const GITHUB_ARTIFACT_WRITER_PERMISSIONS = Object.freeze({
   contents: "write",
   metadata: "read"
 } as const);
-/** Pull-request-only capability; it cannot create or change Git objects. */
+/** Pull-request-only capability; contents:read resolves private-repo refs without permitting any Git object/ref writes. */
 export const GITHUB_DRAFT_PR_PERMISSIONS = Object.freeze({
+  contents: "read",
   pull_requests: "write",
   metadata: "read"
 } as const);

@@ -27,6 +27,8 @@ export interface AuthorizedArtifactGitHubCapability {
   readonly artifactHash: string;
   readonly baseRef: string;
   readonly baseCommitSha: string;
+  readonly pullRequestMode: import("../remediation/execution-artifact.js").PullRequestDeliveryMode;
+  readonly resumePullRequest?: Readonly<{ branchName: string; commitSha: string }>;
   readonly lease: Readonly<{ remediationId: string; workerId: string; leaseTokenHash: string; expiresAt: string }>;
   readonly permissions: typeof GITHUB_ARTIFACT_WRITER_PERMISSIONS;
   readonly expiresAt: string;
@@ -53,6 +55,8 @@ export interface AuthorizedArtifactPullRequestCapability {
   readonly artifactHash: string;
   readonly baseRef: string;
   readonly baseCommitSha: string;
+  readonly pullRequestMode: import("../remediation/execution-artifact.js").PullRequestDeliveryMode;
+  readonly resumePullRequest?: Readonly<{ branchName: string; commitSha: string }>;
   readonly lease: Readonly<{ remediationId: string; workerId: string; leaseTokenHash: string; expiresAt: string }>;
   readonly permissions: typeof GITHUB_DRAFT_PR_PERMISSIONS;
   readonly expiresAt: string;
@@ -213,6 +217,8 @@ export class GitHubExecutionCapabilityService {
       artifactHash: context.artifactHash,
       baseRef: context.baseRef,
       baseCommitSha: context.baseCommitSha,
+      pullRequestMode: context.pullRequestMode ?? "draft",
+      ...(context.resumePullRequest ? { resumePullRequest: context.resumePullRequest } : {}),
       lease: leaseView,
       permissions: GITHUB_ARTIFACT_WRITER_PERMISSIONS,
       expiresAt: new Date(expiresAtMs).toISOString(),
@@ -335,6 +341,8 @@ export class GitHubExecutionCapabilityService {
       artifactHash: source.artifactHash,
       baseRef: source.baseRef,
       baseCommitSha: source.baseCommitSha,
+      pullRequestMode: source.pullRequestMode,
+      ...(source.resumePullRequest ? { resumePullRequest: source.resumePullRequest } : {}),
       lease: source.lease,
       permissions: GITHUB_DRAFT_PR_PERMISSIONS,
       expiresAt: new Date(expiresAtMs).toISOString(),
@@ -473,6 +481,9 @@ function sameExecution(a: TrustedClaimExecutionContext, b: TrustedClaimExecution
     a.repositoryName === b.repositoryName && a.baseRef === b.baseRef && a.baseCommitSha === b.baseCommitSha &&
     a.artifactHash === b.artifactHash && a.lease.leaseToken === b.lease.leaseToken &&
     a.filePath === b.filePath && a.operation === b.operation && a.mode === b.mode &&
+    a.pullRequestMode === b.pullRequestMode &&
+    a.resumePullRequest?.branchName === b.resumePullRequest?.branchName &&
+    a.resumePullRequest?.commitSha === b.resumePullRequest?.commitSha &&
     a.lease.workerId === b.lease.workerId;
 }
 
@@ -483,6 +494,7 @@ export function trustedExecutionContextFingerprint(context: TrustedClaimExecutio
     context.repositoryOwner, context.repositoryName, context.baseRef, context.baseCommitSha, context.artifactHash,
     context.filePath, context.operation, context.mode, context.originalBlobSha, context.originalContentSha256,
     context.originalContentBase64, context.originalMode, context.originalFileType, context.renderedContentSha256,
+    context.pullRequestMode, context.resumePullRequest?.branchName ?? null, context.resumePullRequest?.commitSha ?? null,
     context.lease.remediationId, context.lease.tenantId, context.lease.projectId, context.lease.workerId,
     context.lease.leaseToken, context.lease.expiresAt];
   return createHash("sha256").update(JSON.stringify(tuple), "utf8").digest("hex");
@@ -496,6 +508,7 @@ function exactPermissions(value: GitHubInstallationToken["permissions"]): boolea
 
 function exactPullRequestPermissions(value: GitHubInstallationToken["permissions"]): boolean {
   const permissions = value as unknown as Record<string, unknown>;
-  return !!value && permissions.pull_requests === "write" && permissions.metadata === "read" && Object.keys(value).length === 2 &&
-    Object.keys(value).every((key) => key === "pull_requests" || key === "metadata");
+  return !!value && permissions.contents === "read" && permissions.pull_requests === "write" &&
+    permissions.metadata === "read" && Object.keys(value).length === 3 &&
+    Object.keys(value).every((key) => key === "contents" || key === "pull_requests" || key === "metadata");
 }

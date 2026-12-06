@@ -589,3 +589,80 @@ test("withSerializationRetry retries bounded PostgreSQL serialization conflicts 
   );
   assert.equal(exhaustedAttempts, 4);
 });
+
+test("trusted claim context validates sealed resumePullRequest replacement binding and rejects tampering or expiry", async () => {
+  const { remediationBranchName } = await import("../../src/remediation/remediation-attempt-identity.js");
+  const { createHash: sha256Hash } = await import("node:crypto");
+  const predecessorProposalId = "00000000-0000-4000-8000-000000000099";
+  const predecessorArtifactHash = "f".repeat(64);
+  const resumedBranch = remediationBranchName(predecessorProposalId, predecessorArtifactHash);
+  const verifiedCommitSha = "81cc55b66ea4ed56275d4a9c9b4ee11318dbf1d7";
+  const resumeSnapshot = {
+    ...planSnapshot,
+    replacement: {
+      proposalId: predecessorProposalId,
+      artifactHash: predecessorArtifactHash,
+      baseRef: "main",
+      baseCommitSha: "b".repeat(40),
+      resumePullRequest: { branchName: resumedBranch, commitSha: verifiedCommitSha }
+    }
+  };
+  const resumePlanHash = sha256Hash("sha256").update(JSON.stringify(resumeSnapshot), "utf8").digest("hex");
+  const resumeArtifact = renderExecutionArtifact({
+    scope: { ...scope, planHash: resumePlanHash },
+    finding: { requirementId: "req", ruleId: "rule", ruleVersion: "1", signal: "metric", outcome: "gap",
+      expected: "count >= 1", observed: "0", reason: "No matching evidence." },
+    snapshot: { immutableRepositoryId: scope.githubRepositoryId, baseRef: "main", baseCommitSha: "b".repeat(40),
+      filePath: "config/observability/metrics.yaml",
+      file: { content: null, contentBase64: null, blobSha: null, mode: null, fileType: null, isRegularFile: true } },
+    createdAt: new Date("2026-11-06T00:00:00.000Z"),
+    pullRequestMode: "regular",
+    resumePullRequest: { branchName: resumedBranch, commitSha: verifiedCommitSha }
+  });
+
+  const ok = await harness({
+    mutate: (state) => {
+      state.remediation.planHash = resumePlanHash;
+      state.remediation.planSnapshot = structuredClone(resumeSnapshot);
+      state.remediation.executionArtifact = structuredClone(resumeArtifact.artifact);
+      state.remediation.executionArtifactHash = resumeArtifact.artifactHash;
+      state.remediation.approvedArtifactHash = resumeArtifact.artifactHash;
+    }
+  }).service.prepare(lease);
+  assert.ok(ok);
+  assert.deepEqual(ok.resumePullRequest, { branchName: resumedBranch, commitSha: verifiedCommitSha });
+  assert.equal(ok.predecessorBranch, undefined);
+  assert.equal(ok.pullRequestMode, "regular");
+
+  const tamperedSnapshot = {
+    ...planSnapshot,
+    replacement: {
+      ...resumeSnapshot.replacement,
+      resumePullRequest: { branchName: resumedBranch, commitSha: "e".repeat(40) }
+    }
+  };
+  // Tampered replacement branch/commit fails closed
+  const mismatched = await harness({
+    mutate: (state) => {
+      state.remediation.planHash = resumePlanHash;
+      (state.remediation as { planSnapshot: unknown }).planSnapshot = structuredClone(tamperedSnapshot);
+      state.remediation.executionArtifact = structuredClone(resumeArtifact.artifact);
+      state.remediation.executionArtifactHash = resumeArtifact.artifactHash;
+      state.remediation.approvedArtifactHash = resumeArtifact.artifactHash;
+    }
+  }).service.prepare(lease);
+  assert.equal(mismatched, null);
+
+  // Expired lease fails closed
+  const expired = await harness({
+    leaseExpiredInitially: true,
+    mutate: (state) => {
+      state.remediation.planHash = resumePlanHash;
+      state.remediation.planSnapshot = structuredClone(resumeSnapshot);
+      state.remediation.executionArtifact = structuredClone(resumeArtifact.artifact);
+      state.remediation.executionArtifactHash = resumeArtifact.artifactHash;
+      state.remediation.approvedArtifactHash = resumeArtifact.artifactHash;
+    }
+  }).service.prepare(lease);
+  assert.equal(expired, null);
+});

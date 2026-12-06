@@ -3,7 +3,7 @@ import { Prisma, PrismaClient } from "@prisma/client";
 import { buildIdempotencyKey, isRemediationSupported, planRemediation, type FindingSummary } from "../../../phase-07/src/remediation/planner.js";
 import { hasOrganizationPermission, type OrganizationPermission } from "../organizations/permissions.js";
 import { executionArtifactMetadata, type RemediationExecutionArtifact, verifyExecutionArtifact } from "../remediation/execution-artifact.js";
-import { renderExecutionArtifact, type TrustedRepositorySnapshot } from "../remediation/execution-artifact.js";
+import { renderExecutionArtifact, type PullRequestDeliveryMode, type TrustedRepositorySnapshot } from "../remediation/execution-artifact.js";
 import type { TrustedRepositorySnapshotReader } from "../remediation/execution-artifact-preparation.js";
 import { findBlockingRemediationAttempt, lockRemediationIdentity, remediationBranchName, replacementReview, type ReplacementReview } from "../remediation/remediation-attempt-identity.js";
 
@@ -143,11 +143,21 @@ function serializePlanSnapshot(snapshot: unknown): string | null {
 
     // Retain v1's creation key order explicitly. JSONB may reorder object keys
     // on storage, so this reconstructs the same bytes independently of read order.
-    const review = hasReview ? recordWithExactKeys(root.replacement, ["proposalId", "artifactHash", "baseRef", "baseCommitSha"]) : null;
+    const review = hasReview
+      ? (recordWithExactKeys(root.replacement, ["proposalId", "artifactHash", "baseRef", "baseCommitSha"]) ??
+         recordWithExactKeys(root.replacement, ["proposalId", "artifactHash", "baseRef", "baseCommitSha", "resumePullRequest"]))
+      : null;
     if (hasReview && (!review || typeof review.proposalId !== "string" || !/^[0-9a-f-]{36}$/i.test(review.proposalId) ||
         typeof review.artifactHash !== "string" || !/^[0-9a-f]{64}$/.test(review.artifactHash) ||
         typeof review.baseCommitSha !== "string" || !/^[0-9a-f]{40}$/.test(review.baseCommitSha) ||
         typeof review.baseRef !== "string" || !review.baseRef || review.baseRef.length > 255)) return null;
+    const resumeTarget = review && Object.hasOwn(review, "resumePullRequest")
+      ? recordWithExactKeys(review.resumePullRequest, ["branchName", "commitSha"])
+      : null;
+    if (review && Object.hasOwn(review, "resumePullRequest") &&
+        (!resumeTarget || typeof resumeTarget.branchName !== "string" ||
+         !/^cloudpilot\/remediation\/[0-9a-f]{40}$/.test(resumeTarget.branchName) ||
+         typeof resumeTarget.commitSha !== "string" || !/^[0-9a-f]{40}$/.test(resumeTarget.commitSha))) return null;
     const canonical = {
       schemaVersion: 1,
       plannerVersion: "phase07-planner-v1",
@@ -166,7 +176,8 @@ function serializePlanSnapshot(snapshot: unknown): string | null {
         commitMessage: patch.commitMessage, summary: patch.summary
       },
       ...(review ? { replacement: {
-        proposalId: review.proposalId, artifactHash: review.artifactHash, baseRef: review.baseRef, baseCommitSha: review.baseCommitSha
+        proposalId: review.proposalId, artifactHash: review.artifactHash, baseRef: review.baseRef, baseCommitSha: review.baseCommitSha,
+        ...(resumeTarget ? { resumePullRequest: { branchName: resumeTarget.branchName, commitSha: resumeTarget.commitSha } } : {})
       } } : {})
     };
     const serialized = JSON.stringify(canonical);
@@ -290,7 +301,7 @@ export class PrismaRemediationProposalRepository implements RemediationProposalS
 
   async createReplacement(input: { tenantId: string; remediationId: string; identityUserId: string; actorSubject: string }) {
     const predecessor = await this.replacementPredecessor(this.prisma, input.tenantId, input.remediationId, input.identityUserId);
-    const { row, artifact } = predecessor;
+    const { row, artifact, resumePullRequest } = predecessor;
     const snapshots = this.artifactSnapshots;
     if (!snapshots) throw new RemediationProposalError(503, "Repository verification is unavailable.");
     let snapshot: TrustedRepositorySnapshot;
@@ -299,18 +310,37 @@ export class PrismaRemediationProposalRepository implements RemediationProposalS
         identityUserId: input.identityUserId, tenantId: row.tenant_id, organizationId: row.organization_id,
         projectId: row.project_id, repositoryBindingId: row.repository_binding_id,
         installationRecordId: artifact.installationRecordId, immutableRepositoryId: artifact.githubRepositoryId,
-        filePath: artifact.filePath, requireAbsentBranch: remediationBranchName(row.id, row.approved_artifact_hash!)
+        filePath: artifact.filePath,
+        ...(resumePullRequest
+          ? {
+              requireResumableBranch: {
+                branchName: resumePullRequest.branchName,
+                commitSha: resumePullRequest.commitSha,
+                expectedBaseCommitSha: artifact.baseCommitSha,
+                expectedRenderedContentSha256: artifact.renderedContentSha256
+              }
+            }
+          : { requireAbsentBranch: remediationBranchName(row.id, row.approved_artifact_hash!) })
       });
     } catch {
-      throw new RemediationProposalError(409, "Repository verification failed or the previous remediation branch still exists.");
+      throw new RemediationProposalError(
+        409,
+        resumePullRequest
+          ? "Repository verification failed, an existing pull request was found, or the verified branch/commit changed. Review the repository before resuming PR delivery."
+          : "Repository verification failed or the previous remediation branch still exists."
+      );
     }
     if (snapshot.immutableRepositoryId !== artifact.githubRepositoryId || snapshot.filePath !== artifact.filePath ||
-        snapshot.baseRef !== artifact.baseRef || snapshot.file.blobSha !== artifact.originalBlobSha)
+        snapshot.baseRef !== artifact.baseRef || snapshot.file.blobSha !== artifact.originalBlobSha ||
+        (resumePullRequest && snapshot.baseCommitSha !== artifact.baseCommitSha))
       throw new RemediationProposalError(409, "The default branch or target file changed. Review the repository before replacing this remediation.");
     return this.createAttempt({
       tenantId: input.tenantId, projectId: row.project_id, findingId: row.finding_id,
       requesterIdentityUserId: input.identityUserId, actorSubject: input.actorSubject
-    }, { proposalId: row.id, artifactHash: row.approved_artifact_hash!, baseRef: snapshot.baseRef, baseCommitSha: snapshot.baseCommitSha });
+    }, {
+      proposalId: row.id, artifactHash: row.approved_artifact_hash!, baseRef: snapshot.baseRef, baseCommitSha: snapshot.baseCommitSha,
+      ...(resumePullRequest ? { resumePullRequest } : {})
+    });
   }
 
   private async replacementPredecessor(tx: Prisma.TransactionClient, tenantId: string, id: string, actorId: string) {
@@ -339,9 +369,75 @@ export class PrismaRemediationProposalRepository implements RemediationProposalS
             AND j.event_type IN ('request_intent', 'remote_result_verified') AND j.stage NOT IN ('blob', 'tree'))
       ) AS eligible
     `;
-    if (!artifact || !row.approved_artifact_hash || !eligible[0]?.eligible)
-      throw new RemediationProposalError(409, "Replacement requires a reconciled failure with no active lease or commit, branch, or PR mutation history.");
-    return { row, artifact };
+    if (artifact && row.approved_artifact_hash && eligible[0]?.eligible) {
+      return { row, artifact };
+    }
+    if (artifact && row.approved_artifact_hash) {
+      const priorReview = replacementReview(row.plan_snapshot);
+      const isChainedResume = Boolean(artifact.resumePullRequest);
+      if (isChainedResume &&
+          (!priorReview?.resumePullRequest ||
+           priorReview.resumePullRequest.branchName !== artifact.resumePullRequest!.branchName ||
+           priorReview.resumePullRequest.commitSha !== artifact.resumePullRequest!.commitSha)) {
+        throw new RemediationProposalError(409, "Replacement requires a reconciled failure with no active lease or commit, branch, or PR mutation history.");
+      }
+      const expectedBranch = isChainedResume
+        ? artifact.resumePullRequest!.branchName
+        : remediationBranchName(row.id, row.approved_artifact_hash);
+      const resumable = isChainedResume
+        ? await tx.$queryRaw<Array<{ commitSha: string }>>`
+            SELECT e.commit_sha AS "commitSha"
+            FROM remediations r JOIN remediation_executions e
+              ON e.remediation_id = r.id AND e.tenant_id = r.tenant_id AND e.project_id = r.project_id
+              AND e.organization_id = r.organization_id
+            WHERE r.id = ${id} AND r.tenant_id = ${tenantId} AND r.status = 'failed'
+              AND r.approval_state = 'approved' AND r.lease_token IS NULL AND r.pr_number IS NULL
+              AND (r.branch_name IS NULL OR r.branch_name = ${expectedBranch})
+              AND e.status = 'reconciliation_resolved' AND e.reconciliation_outcome = 'failed'
+              AND e.stage = 'pull_request'
+              AND e.lease_token_hash IS NULL AND e.reconciliation_lease_hash IS NULL AND e.recovery_lease_hash IS NULL
+              AND e.commit_sha = ${artifact.resumePullRequest!.commitSha}
+              AND e.branch_name = ${expectedBranch}
+              AND e.pull_request_number IS NULL AND e.pull_request_url IS NULL
+              AND e.artifact_hash = r.approved_artifact_hash
+              AND NOT EXISTS (SELECT 1 FROM remediation_execution_events pr WHERE pr.execution_id = e.id
+                AND pr.event_type = 'remote_result_verified' AND pr.stage = 'pull_request')
+              AND NOT EXISTS (SELECT 1 FROM remediation_execution_events cl WHERE cl.execution_id = e.id
+                AND cl.stage = 'pull_request_close')
+            LIMIT 1
+          `
+        : await tx.$queryRaw<Array<{ commitSha: string }>>`
+            SELECT e.commit_sha AS "commitSha"
+            FROM remediations r JOIN remediation_executions e
+              ON e.remediation_id = r.id AND e.tenant_id = r.tenant_id AND e.project_id = r.project_id
+              AND e.organization_id = r.organization_id
+            WHERE r.id = ${id} AND r.tenant_id = ${tenantId} AND r.status = 'failed'
+              AND r.approval_state = 'approved' AND r.lease_token IS NULL AND r.pr_number IS NULL
+              AND (r.branch_name IS NULL OR r.branch_name = ${expectedBranch})
+              AND e.status = 'reconciliation_resolved' AND e.reconciliation_outcome = 'failed'
+              AND e.stage = 'pull_request'
+              AND e.lease_token_hash IS NULL AND e.reconciliation_lease_hash IS NULL AND e.recovery_lease_hash IS NULL
+              AND e.commit_sha ~ '^[0-9a-f]{40}$'
+              AND e.branch_name = ${expectedBranch}
+              AND e.pull_request_number IS NULL AND e.pull_request_url IS NULL
+              AND e.artifact_hash = r.approved_artifact_hash
+              AND EXISTS (SELECT 1 FROM remediation_execution_events c WHERE c.execution_id = e.id
+                AND c.event_type = 'remote_result_verified' AND c.stage = 'commit' AND c.commit_sha = e.commit_sha)
+              AND EXISTS (SELECT 1 FROM remediation_execution_events b WHERE b.execution_id = e.id
+                AND b.event_type = 'remote_result_verified' AND b.stage = 'branch'
+                AND b.branch_name = e.branch_name AND b.commit_sha = e.commit_sha)
+              AND NOT EXISTS (SELECT 1 FROM remediation_execution_events pr WHERE pr.execution_id = e.id
+                AND pr.event_type = 'remote_result_verified' AND pr.stage = 'pull_request')
+              AND NOT EXISTS (SELECT 1 FROM remediation_execution_events cl WHERE cl.execution_id = e.id
+                AND cl.stage = 'pull_request_close')
+            LIMIT 1
+          `;
+      const commitSha = resumable[0]?.commitSha;
+      if (commitSha) {
+        return { row, artifact, resumePullRequest: { branchName: expectedBranch, commitSha } };
+      }
+    }
+    throw new RemediationProposalError(409, "Replacement requires a reconciled failure with no active lease or commit, branch, or PR mutation history.");
   }
 
   private async createAttempt(input: CreateRemediationProposalInput, review?: ReplacementReview): Promise<{ proposal: Record<string, unknown>; replayed: boolean }> {
@@ -362,8 +458,9 @@ export class PrismaRemediationProposalRepository implements RemediationProposalS
           if ((await this.findLatestFindingOutcomeForProposal(tx, predecessor.row))?.outcome === "pass")
             throw new RemediationProposalError(409, "A newer scan resolved this finding.");
         }
-        const idempotencyKey = review ? `replacement:${review.proposalId}:${review.baseCommitSha}` :
-          buildIdempotencyKey(input.tenantId, context.finding.id, context.finding.ruleId, context.finding.ruleVersion);
+        const idempotencyKey = review
+          ? (review.resumePullRequest ? `replacement:${review.proposalId}:${review.baseCommitSha}:pr-resume` : `replacement:${review.proposalId}:${review.baseCommitSha}`)
+          : buildIdempotencyKey(input.tenantId, context.finding.id, context.finding.ruleId, context.finding.ruleVersion);
         conflictIdentity = { key: idempotencyKey, hash: planHash, binding: context.binding.id, repositoryId: context.binding.githubRepositoryId, organizationId: context.project.organizationId!, findingId: context.finding.id };
         const prior = await tx.$queryRaw<ProposalRow[]>`SELECT ${Prisma.raw(RETURNING_PROPOSAL)} FROM remediations WHERE idempotency_key = ${idempotencyKey} LIMIT 1`;
         if (prior[0]) return this.replayOrConflict(prior[0], input, context, planHash);
@@ -371,7 +468,9 @@ export class PrismaRemediationProposalRepository implements RemediationProposalS
         const existing = await tx.$queryRaw<Array<{ id: string; status: string; approval_state: string | null; pull_request_url: string | null; pull_request_number: number | null }>>`${findBlockingRemediationAttempt({
           organizationId: Prisma.sql`${context.project.organizationId}::uuid`, repositoryId: Prisma.sql`${context.binding.githubRepositoryId}`,
           filePath: Prisma.sql`${filePath}`, requirementId: Prisma.sql`${context.finding.requirementId}`,
-          attemptId: Prisma.sql`NULL::text`, reviewedPredecessorId: Prisma.sql`${review?.proposalId ?? null}::text`
+          attemptId: Prisma.sql`NULL::text`, reviewedPredecessorId: Prisma.sql`${review?.proposalId ?? null}::text`,
+          resumeBranchName: Prisma.sql`${review?.resumePullRequest?.branchName ?? null}::text`,
+          resumeCommitSha: Prisma.sql`${review?.resumePullRequest?.commitSha ?? null}::text`
         })}`;
         if (existing[0]) throw new RemediationProposalError(409, "Another remediation already owns this repository change or still requires review.", { code: "remediation_conflict", existingProposalId: existing[0].id, existingProposalStatus: existing[0].status, existingApprovalState: existing[0].approval_state, ...(existing[0].pull_request_url ? { pullRequestUrl: existing[0].pull_request_url } : {}), ...(existing[0].pull_request_number !== null ? { pullRequestNumber: existing[0].pull_request_number } : {}) });
 
@@ -400,7 +499,26 @@ export class PrismaRemediationProposalRepository implements RemediationProposalS
           organizationId: context.project.organizationId!, tenantId: input.tenantId, projectId: context.project.id,
           actorType: "user", actorUserId: input.requesterIdentityUserId, action: "REMEDIATION_PROPOSAL_CREATED",
           targetType: "remediation", targetId: row.id,
-          metadata: { planHash, repositoryBindingId: context.binding.id, githubRepositoryId: context.binding.githubRepositoryId.toString(), ...(review ? { replacement: { ...review } } : {}), ...(row.finding_id !== input.findingId ? { findingId: row.finding_id, sourceFindingId: input.findingId, sourceScanId: context.sourceScanId } : {}) }
+          metadata: {
+            planHash,
+            repositoryBindingId: context.binding.id,
+            githubRepositoryId: context.binding.githubRepositoryId.toString(),
+            ...(review ? {
+              replacement: {
+                proposalId: review.proposalId,
+                artifactHash: review.artifactHash,
+                baseRef: review.baseRef,
+                baseCommitSha: review.baseCommitSha,
+                ...(review.resumePullRequest ? {
+                  resumePullRequest: {
+                    branchName: review.resumePullRequest.branchName,
+                    commitSha: review.resumePullRequest.commitSha
+                  }
+                } : {})
+              }
+            } : {}),
+            ...(row.finding_id !== input.findingId ? { findingId: row.finding_id, sourceFindingId: input.findingId, sourceScanId: context.sourceScanId } : {})
+          }
         } });
         return { proposal: publicProposal(row), replayed: false };
       }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
@@ -564,7 +682,7 @@ export class PrismaRemediationProposalRepository implements RemediationProposalS
    * plan, finding, repository scope, patch, and artifact hash are all derived here.
    */
   async prepareExecutionArtifact(input: {
-    tenantId: string; remediationId: string; identityUserId: string;
+    tenantId: string; remediationId: string; identityUserId: string; pullRequestMode?: PullRequestDeliveryMode;
   }): Promise<{ artifactHash: string; replayed: boolean }> {
     const artifactSnapshots = this.artifactSnapshots;
     if (!artifactSnapshots) throw new RemediationProposalError(503, "Execution artifact preparation is unavailable.");
@@ -591,6 +709,20 @@ export class PrismaRemediationProposalRepository implements RemediationProposalS
       const current = await this.loadContext(tx, row.tenant_id, row.project_id, row.finding_id,
         input.identityUserId, "remediation:create");
       const review = replacementReview(row.plan_snapshot);
+      let predecessorRenderedSha256: string | undefined;
+      if (review?.resumePullRequest) {
+        const predRows = await tx.$queryRaw<Array<{ renderedSha: string | null }>>`
+          SELECT execution_artifact->>'renderedContentSha256' AS "renderedSha"
+          FROM remediations
+          WHERE id = ${review.proposalId} AND tenant_id = ${row.tenant_id} AND approved_artifact_hash = ${review.artifactHash}
+          LIMIT 1
+        `;
+        const renderedSha = predRows[0]?.renderedSha;
+        if (typeof renderedSha !== "string" || !/^[0-9a-f]{64}$/.test(renderedSha)) {
+          throw new RemediationProposalError(409, "The predecessor remediation artifact is no longer valid for PR recovery.");
+        }
+        predecessorRenderedSha256 = renderedSha;
+      }
       const currentPlan = makePlanSnapshot(current.project.id, current.finding, current.binding, review);
       if (current.project.organizationId !== row.organization_id || current.binding.id !== row.repository_binding_id ||
           current.binding.githubRepositoryId !== row.github_repository_id || hashPlan(currentPlan) !== row.plan_hash)
@@ -608,7 +740,7 @@ export class PrismaRemediationProposalRepository implements RemediationProposalS
         githubRepositoryId: current.binding.githubRepositoryId.toString(),
         planHash: row.plan_hash, filePath: patch.filePath
       };
-      return { kind: "ready" as const, context, finding: current.finding, review };
+      return { kind: "ready" as const, context, finding: current.finding, review, predecessorRenderedSha256 };
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
 
     if (prepared.kind === "replay") return { artifactHash: prepared.replay, replayed: true };
@@ -623,7 +755,18 @@ export class PrismaRemediationProposalRepository implements RemediationProposalS
         installationRecordId: prepared.context.installationRecordId,
         immutableRepositoryId: prepared.context.githubRepositoryId,
         filePath: prepared.context.filePath,
-        ...(prepared.review ? { requireAbsentBranch: remediationBranchName(prepared.review.proposalId, prepared.review.artifactHash) } : {})
+        ...(prepared.review
+          ? prepared.review.resumePullRequest
+            ? {
+                requireResumableBranch: {
+                  branchName: prepared.review.resumePullRequest.branchName,
+                  commitSha: prepared.review.resumePullRequest.commitSha,
+                  expectedBaseCommitSha: prepared.review.baseCommitSha,
+                  ...(prepared.predecessorRenderedSha256 ? { expectedRenderedContentSha256: prepared.predecessorRenderedSha256 } : {})
+                }
+              }
+            : { requireAbsentBranch: remediationBranchName(prepared.review.proposalId, prepared.review.artifactHash) }
+          : {})
       });
     } catch {
       throw new RemediationProposalError(502, "Trusted repository snapshot could not be read.");
@@ -643,10 +786,15 @@ export class PrismaRemediationProposalRepository implements RemediationProposalS
           installationRecordId: prepared.context.installationRecordId, planHash: prepared.context.planHash
         },
         finding: prepared.finding,
-        snapshot
+        snapshot,
+        pullRequestMode: input.pullRequestMode ?? "regular",
+        ...(prepared.review?.resumePullRequest ? { resumePullRequest: prepared.review.resumePullRequest } : {})
       });
     } catch {
       throw new RemediationProposalError(409, "Trusted repository snapshot validation failed.");
+    }
+    if (prepared.predecessorRenderedSha256 && sealed.artifact.renderedContentSha256 !== prepared.predecessorRenderedSha256) {
+      throw new RemediationProposalError(409, "The approved correction no longer matches the verified predecessor commit.");
     }
     const expectedOperation = snapshot.file.content === null ? "create" : "update";
     if (sealed.artifact.filePath !== prepared.context.filePath || sealed.artifact.operation !== expectedOperation ||
@@ -997,13 +1145,46 @@ export class PrismaRemediationProposalRepository implements RemediationProposalS
     if (!artifact) return; // The regular approval transaction reports missing artifact.
     const snapshots = this.artifactSnapshots;
     if (!snapshots) throw new RemediationProposalError(503, "Repository verification is unavailable.");
+    if (review.resumePullRequest) {
+      if (!artifact.resumePullRequest ||
+          artifact.resumePullRequest.branchName !== review.resumePullRequest.branchName ||
+          artifact.resumePullRequest.commitSha !== review.resumePullRequest.commitSha ||
+          !/^cloudpilot\/remediation\/[0-9a-f]{40}$/.test(review.resumePullRequest.branchName) ||
+          !/^[0-9a-f]{40}$/.test(review.resumePullRequest.commitSha)) {
+        throw new RemediationProposalError(409, "The recovery artifact does not match the reviewed verified branch and commit.");
+      }
+      const [pred] = await this.prisma.$queryRaw<ProposalRow[]>`
+        SELECT ${Prisma.raw(RETURNING_PROPOSAL)} FROM remediations
+        WHERE id = ${review.proposalId} AND tenant_id = ${row.tenant_id} AND approved_artifact_hash = ${review.artifactHash} LIMIT 1
+      `;
+      const predArtifact = pred ? assertArtifactIntegrity(pred) : null;
+      const matchesDirectOrigin = Boolean(pred?.approved_artifact_hash &&
+        remediationBranchName(pred.id, pred.approved_artifact_hash) === review.resumePullRequest.branchName);
+      const matchesChainedOrigin = Boolean(predArtifact?.resumePullRequest &&
+        predArtifact.resumePullRequest.branchName === review.resumePullRequest.branchName &&
+        predArtifact.resumePullRequest.commitSha === review.resumePullRequest.commitSha);
+      if (!matchesDirectOrigin && !matchesChainedOrigin) {
+        throw new RemediationProposalError(409, "The recovery artifact does not match the reviewed verified branch and commit.");
+      }
+    } else if (artifact.resumePullRequest) {
+      throw new RemediationProposalError(409, "Unexpected PR-resume target on a non-resume replacement artifact.");
+    }
     let snapshot;
     try {
       snapshot = await snapshots.readSnapshot({
         identityUserId: input.identityUserId, tenantId: row.tenant_id, organizationId: row.organization_id,
         projectId: row.project_id, repositoryBindingId: row.repository_binding_id, installationRecordId: artifact.installationRecordId,
         immutableRepositoryId: artifact.githubRepositoryId, filePath: artifact.filePath,
-        requireAbsentBranch: remediationBranchName(review.proposalId, review.artifactHash)
+        ...(review.resumePullRequest
+          ? {
+              requireResumableBranch: {
+                branchName: review.resumePullRequest.branchName,
+                commitSha: review.resumePullRequest.commitSha,
+                expectedBaseCommitSha: review.baseCommitSha,
+                expectedRenderedContentSha256: artifact.renderedContentSha256
+              }
+            }
+          : { requireAbsentBranch: remediationBranchName(review.proposalId, review.artifactHash) })
       });
     } catch {
       throw new RemediationProposalError(409, "Repository verification failed or previous remediation resources still exist.");

@@ -143,6 +143,23 @@ test("artifact writer and PR profiles request and validate their exact minimal p
   })));
   await assert.rejects(overprivilegedPullRequest.getDraftPullRequestInstallationToken(authorizedScope("77", "42")),
     (error: unknown) => error instanceof GitHubAppTokenError && error.code === "invalid_github_response");
+
+  const missingContentsReadPullRequest = tokenService(credentials, makeFetcher(() => githubResponse(FIXED_NOW, {
+    permissions: { pull_requests: "write", metadata: "read" }
+  })));
+  await assert.rejects(missingContentsReadPullRequest.getDraftPullRequestInstallationToken(authorizedScope("77", "42")),
+    (error: unknown) => error instanceof GitHubAppTokenError && error.code === "invalid_github_response");
+
+  let prTokenBody = "";
+  const exactPullRequest = tokenService(credentials, makeFetcher(() => githubResponse(FIXED_NOW, {
+    permissions: GITHUB_DRAFT_PR_PERMISSIONS
+  }), (_url, init) => { prTokenBody = String(init.body); }));
+  const prToken = await exactPullRequest.getDraftPullRequestInstallationToken(authorizedScope("77", "42"));
+  assert.deepEqual(JSON.parse(prTokenBody), {
+    repository_ids: [42],
+    permissions: { contents: "read", pull_requests: "write", metadata: "read" }
+  });
+  assert.deepEqual(prToken.permissions, { contents: "read", pull_requests: "write", metadata: "read" });
 });
 
 test("cache keeps the artifact-writer token separate from the broader pull-request token", async () => {

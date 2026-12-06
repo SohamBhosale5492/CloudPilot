@@ -91,7 +91,7 @@ function setup(options: { mutate?: (s: ReturnType<typeof state>) => void; tokenM
     return options.tokenMutate ? options.tokenMutate(minted) : minted;
   }, async getDraftPullRequestInstallationToken(input: { installationId: string; repositoryId: string }) {
     tokenRequests++; assert.equal(input.installationId, ids.installationId); assert.equal(input.repositoryId, ids.repositoryId);
-    return { ...minted, permissions: { pull_requests: "write", metadata: "read" } } as GitHubInstallationToken;
+    return { ...minted, permissions: { contents: "read", pull_requests: "write", metadata: "read" } } as GitHubInstallationToken;
   }, invalidate() { invalidations++; } };
   const fetchImpl = (async (input: string | URL | Request) => {
     requests++;
@@ -131,7 +131,7 @@ test("issues a separate pull-request-only capability linked to the exact live ar
   const prCapability = await h.service.issueDraftPullRequestCapability(capability);
   assert.ok(prCapability);
   assert.equal(isAuthorizedArtifactPullRequestCapability(prCapability), true);
-  assert.deepEqual(prCapability.permissions, { pull_requests: "write", metadata: "read" });
+  assert.deepEqual(prCapability.permissions, { contents: "read", pull_requests: "write", metadata: "read" });
   assert.deepEqual(capability.permissions, { contents: "write", metadata: "read" });
   assert.equal(h.service.pullRequestClientFor(prCapability), h.service.pullRequestClientFor(prCapability));
   assert.equal("token" in prCapability, false);

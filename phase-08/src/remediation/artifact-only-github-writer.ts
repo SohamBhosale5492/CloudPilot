@@ -127,11 +127,125 @@ export class ArtifactOnlyGitHubWriter {
     } catch { return null; }
   }
 
+  async verifyExistingCommit(input: Omit<ArtifactOnlyGitHubWriterInput, "executionSession">): Promise<ArtifactOnlyGitHubWriteResult> {
+    if (!input || !isTrustedClaimExecutionContext(input.context) ||
+        !isAuthorizedArtifactGitHubCapability(input.capability) ||
+        !isLeaseGuardForCapability(input.leaseGuard, input.capability) ||
+        !this.contextMatchesCapability(input.context, input.capability) ||
+        !input.context.resumePullRequest || !input.capability.resumePullRequest) {
+      return { kind: "failed", code: "invalid_trust_input" };
+    }
+    const client = this.capabilities.clientFor(input.capability);
+    if (!client) return { kind: "failed", code: "invalid_trust_input" };
+    const deadlinePassed = (): boolean => {
+      const deadline = this.capabilities.currentDeadlineFor(input.capability);
+      return deadline === null || !Number.isFinite(deadline) || deadline <= this.now();
+    };
+    if (deadlinePassed()) return { kind: "failed", code: "lease_lost" };
+
+    const controller = new AbortController();
+    const externalAbort = () => controller.abort();
+    if (input.signal?.aborted) controller.abort();
+    else input.signal?.addEventListener("abort", externalAbort, { once: true });
+    const stopDeadlineWatch = this.capabilities.watchDeadline(input.capability, () => controller.abort());
+    const guard = async (): Promise<void> => {
+      if (controller.signal.aborted) throw new WriterFailure("lease_lost");
+      try { await input.leaseGuard.assertOwned(controller.signal); }
+      catch { controller.abort(); throw new WriterFailure("lease_lost"); }
+      if (deadlinePassed()) { controller.abort(); throw new WriterFailure("lease_lost"); }
+    };
+
+    try {
+      await guard();
+      const repository = await client.resolveRepository(controller.signal);
+      if (!this.repositoryMatches(repository, input.context, input.capability)) throw new WriterFailure("invalid_trust_input");
+      if (repository.defaultBranch !== input.context.baseRef) throw new WriterFailure("base_ref_moved");
+
+      const ref = await client.readReference(repository, input.context.baseRef, controller.signal);
+      if (ref.sha !== input.context.baseCommitSha) throw new WriterFailure("base_ref_moved");
+      const baseCommit = await client.readCommit(repository, input.context.baseCommitSha, controller.signal);
+      if (baseCommit.sha !== input.context.baseCommitSha) throw new WriterFailure("source_state_mismatch");
+      const baseRoot = await client.readTree(repository, baseCommit.treeSha, controller.signal);
+      if (baseRoot.sha !== baseCommit.treeSha) throw new WriterFailure("source_state_mismatch");
+      await this.verifyOriginalFileAtBase(client, repository, baseCommit, input.context, controller.signal);
+
+      const renderedBytes = input.context.renderedBytes;
+      if (sha256(renderedBytes) !== input.context.renderedContentSha256) throw new WriterFailure("invalid_trust_input");
+      const expectedBlobSha = gitBlobSha(renderedBytes);
+      const baseEntries = await flattenTree(client, repository, baseCommit.treeSha, controller.signal);
+
+      const resume = input.context.resumePullRequest;
+      let branchRef: { readonly sha: string };
+      try {
+        branchRef = await client.readReference(repository, resume.branchName, controller.signal);
+      } catch (error) {
+        if (error instanceof ArtifactGitHubClientError && error.code === "not_found") {
+          throw new WriterFailure("source_state_mismatch");
+        }
+        throw error;
+      }
+      if (branchRef.sha !== resume.commitSha) throw new WriterFailure("source_state_mismatch");
+
+      const resumeCommit = await client.readCommit(repository, resume.commitSha, controller.signal);
+      if (resumeCommit.sha !== resume.commitSha || resumeCommit.parentShas.length !== 1 ||
+          resumeCommit.parentShas[0] !== baseCommit.sha) {
+        throw new WriterFailure("source_state_mismatch");
+      }
+      const resumeEntries = await flattenTree(client, repository, resumeCommit.treeSha, controller.signal);
+      if (!exactSingleFileDelta(baseEntries, resumeEntries, input.context.filePath, input.context.operation, expectedBlobSha)) {
+        throw new WriterFailure("source_state_mismatch");
+      }
+      const resumedEntry = resumeEntries.get(input.context.filePath);
+      if (!resumedEntry || resumedEntry.sha !== expectedBlobSha || resumedEntry.mode !== "100644" || resumedEntry.type !== "blob") {
+        throw new WriterFailure("source_state_mismatch");
+      }
+      const resumedBlob = await client.readBlob(repository, resumedEntry.sha, controller.signal);
+      if (resumedBlob.sha !== expectedBlobSha || !equalBytes(resumedBlob.bytes, renderedBytes)) {
+        throw new WriterFailure("source_state_mismatch");
+      }
+
+      if ((await client.readReference(repository, input.context.baseRef, controller.signal)).sha !== input.context.baseCommitSha) {
+        throw new WriterFailure("base_ref_moved");
+      }
+      await guard();
+      const result = Object.freeze({ kind: "committed" as const, commitSha: resume.commitSha, proposalId: input.context.proposalId,
+        artifactHash: input.context.artifactHash, repositoryId: input.context.githubRepositoryId,
+        baseCommitSha: input.context.baseCommitSha });
+      verifiedWriteResults.set(result, input.capability);
+      return result;
+    } catch (error) {
+      controller.abort();
+      if (error instanceof WriterFailure) {
+        if (error.code === "rate_limited") {
+          return { kind: "failed", code: "rate_limited", ...(error.retryAfterMs !== undefined ? { retryAfterMs: error.retryAfterMs } : {}),
+            ...(error.rejectionEvidence ? { rejectionEvidence: error.rejectionEvidence } : {}) };
+        }
+        if (error.code === "invalid_trust_input" || error.code === "lease_lost" || error.code === "base_ref_moved" ||
+            error.code === "source_state_mismatch" || error.code === "github_read_failed") {
+          return { kind: "failed", code: error.code };
+        }
+        return { kind: "failed", code: "source_state_mismatch" };
+      }
+      if (error instanceof ArtifactGitHubClientError && error.code === "invalid_token") {
+        return { kind: "failed", code: "lease_lost" };
+      }
+      if (error instanceof ArtifactGitHubClientError && error.code === "rate_limited") {
+        return { kind: "failed", code: "rate_limited", ...(error.retryAfterMs !== undefined ? { retryAfterMs: error.retryAfterMs } : {}),
+          ...(error.rejectionEvidence ? { rejectionEvidence: error.rejectionEvidence } : {}) };
+      }
+      return { kind: "failed", code: "github_read_failed" };
+    } finally {
+      stopDeadlineWatch();
+      input.signal?.removeEventListener("abort", externalAbort);
+    }
+  }
+
   async write(input: ArtifactOnlyGitHubWriterInput): Promise<ArtifactOnlyGitHubWriteResult> {
     if (!input || !isTrustedClaimExecutionContext(input.context) ||
         !isAuthorizedArtifactGitHubCapability(input.capability) ||
         !isLeaseGuardForCapability(input.leaseGuard, input.capability) || !isRemediationExecutionSession(input.executionSession) ||
-        !this.contextMatchesCapability(input.context, input.capability)) {
+        !this.contextMatchesCapability(input.context, input.capability) ||
+        input.context.resumePullRequest || input.capability.resumePullRequest) {
       return { kind: "failed", code: "invalid_trust_input" };
     }
     const client = this.capabilities.clientFor(input.capability);
@@ -188,25 +302,7 @@ export class ArtifactOnlyGitHubWriter {
       if (baseCommit.sha !== input.context.baseCommitSha) throw new WriterFailure("source_state_mismatch");
       const baseRoot = await client.readTree(repository, baseCommit.treeSha, controller.signal);
       if (baseRoot.sha !== baseCommit.treeSha) throw new WriterFailure("source_state_mismatch");
-
-      const basePathEntry = await client.resolvePathAtCommit(repository, baseCommit.sha, input.context.filePath, controller.signal);
-      if (input.context.operation === "create") {
-        if (basePathEntry !== null || input.context.originalBlobSha !== null || input.context.originalContentSha256 !== null ||
-            input.context.originalContentBase64 !== null || input.context.originalMode !== null || input.context.originalFileType !== null) {
-          throw new WriterFailure("source_state_mismatch");
-        }
-      } else {
-        if (!basePathEntry || basePathEntry.type !== "blob" || basePathEntry.mode !== "100644" ||
-            basePathEntry.sha !== input.context.originalBlobSha || input.context.originalMode !== "100644" ||
-            input.context.originalFileType !== "blob" || !input.context.originalContentBase64 ||
-            !input.context.originalContentSha256 || !SHA256.test(input.context.originalContentSha256)) {
-          throw new WriterFailure("source_state_mismatch");
-        }
-        const sourceBlob = await client.readBlob(repository, basePathEntry.sha, controller.signal);
-        const expectedOriginal = decodeBase64(input.context.originalContentBase64);
-        if (!expectedOriginal || !equalBytes(sourceBlob.bytes, expectedOriginal) ||
-            sha256(sourceBlob.bytes) !== input.context.originalContentSha256) throw new WriterFailure("source_state_mismatch");
-      }
+      await this.verifyOriginalFileAtBase(client, repository, baseCommit, input.context, controller.signal);
 
       const renderedBytes = input.context.renderedBytes;
       if (sha256(renderedBytes) !== input.context.renderedContentSha256) throw new WriterFailure("invalid_trust_input");
@@ -439,10 +535,41 @@ export class ArtifactOnlyGitHubWriter {
       capability.repository.name === context.repositoryName && capability.lease.remediationId === context.remediationId &&
       capability.executionContextHash === trustedExecutionContextFingerprint(context) &&
       capability.lease.workerId === context.lease.workerId && capability.lease.leaseTokenHash === leaseHash &&
-      capability.lease.expiresAt === context.lease.expiresAt && permissions.contents === "write" &&
+      capability.lease.expiresAt === context.lease.expiresAt &&
+      context.pullRequestMode === capability.pullRequestMode &&
+      context.resumePullRequest?.branchName === capability.resumePullRequest?.branchName &&
+      context.resumePullRequest?.commitSha === capability.resumePullRequest?.commitSha &&
+      permissions.contents === "write" &&
       permissions.metadata === "read" && Object.keys(permissions).length === 2 &&
       Object.keys(permissions).every((key) => key === "contents" || key === "metadata") &&
       Date.parse(capability.expiresAt) > this.now() && Date.parse(context.lease.expiresAt) > this.now();
+  }
+
+  private async verifyOriginalFileAtBase(
+    client: ArtifactOnlyGitHubClient,
+    repository: GitHubRepositoryIdentity,
+    baseCommit: GitHubCommit,
+    context: TrustedClaimExecutionContext,
+    signal: AbortSignal
+  ): Promise<void> {
+    const basePathEntry = await client.resolvePathAtCommit(repository, baseCommit.sha, context.filePath, signal);
+    if (context.operation === "create") {
+      if (basePathEntry !== null || context.originalBlobSha !== null || context.originalContentSha256 !== null ||
+          context.originalContentBase64 !== null || context.originalMode !== null || context.originalFileType !== null) {
+        throw new WriterFailure("source_state_mismatch");
+      }
+      return;
+    }
+    if (!basePathEntry || basePathEntry.type !== "blob" || basePathEntry.mode !== "100644" ||
+        basePathEntry.sha !== context.originalBlobSha || context.originalMode !== "100644" ||
+        context.originalFileType !== "blob" || !context.originalContentBase64 ||
+        !context.originalContentSha256 || !SHA256.test(context.originalContentSha256)) {
+      throw new WriterFailure("source_state_mismatch");
+    }
+    const sourceBlob = await client.readBlob(repository, basePathEntry.sha, signal);
+    const expectedOriginal = decodeBase64(context.originalContentBase64);
+    if (!expectedOriginal || !equalBytes(sourceBlob.bytes, expectedOriginal) ||
+        sha256(sourceBlob.bytes) !== context.originalContentSha256) throw new WriterFailure("source_state_mismatch");
   }
 
   private repositoryMatches(repository: GitHubRepositoryIdentity, context: TrustedClaimExecutionContext,

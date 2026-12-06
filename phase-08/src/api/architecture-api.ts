@@ -188,14 +188,24 @@ export class PrismaArchitectureProjectStore implements ArchitectureProjectStore 
   }
 
   async saveTargetConfig(tenantId: string, projectId: string, actorId: string, targetConfig: unknown, auditContext?: ArchitectureAuditContext): Promise<boolean> {
+    const hasExplicitMetricConfigs = isObject(targetConfig) && Object.prototype.hasOwnProperty.call(targetConfig, "metricConfigs");
     return this.prisma.$transaction(async (tx) => {
-      const updated = await tx.$executeRaw`
-        UPDATE projects
-        SET target_config = ${JSON.stringify(targetConfig)}::jsonb ||
-          CASE WHEN target_config ? 'sourceAnalysis' THEN jsonb_build_object('sourceAnalysis', target_config->'sourceAnalysis') ELSE '{}'::jsonb END,
-            updated_at = NOW()
-        WHERE id = ${projectId} AND tenant_id = ${tenantId}
-      `;
+      const updated = hasExplicitMetricConfigs
+        ? await tx.$executeRaw`
+            UPDATE projects
+            SET target_config = ${JSON.stringify(targetConfig)}::jsonb ||
+              CASE WHEN target_config ? 'sourceAnalysis' THEN jsonb_build_object('sourceAnalysis', target_config->'sourceAnalysis') ELSE '{}'::jsonb END,
+                updated_at = NOW()
+            WHERE id = ${projectId} AND tenant_id = ${tenantId}
+          `
+        : await tx.$executeRaw`
+            UPDATE projects
+            SET target_config = ${JSON.stringify(targetConfig)}::jsonb ||
+              CASE WHEN target_config ? 'sourceAnalysis' THEN jsonb_build_object('sourceAnalysis', target_config->'sourceAnalysis') ELSE '{}'::jsonb END ||
+              CASE WHEN target_config ? 'metricConfigs' THEN jsonb_build_object('metricConfigs', target_config->'metricConfigs') ELSE '{}'::jsonb END,
+                updated_at = NOW()
+            WHERE id = ${projectId} AND tenant_id = ${tenantId}
+          `;
       if (updated !== 1) return false;
       await tx.auditEvent.create({
         data: {

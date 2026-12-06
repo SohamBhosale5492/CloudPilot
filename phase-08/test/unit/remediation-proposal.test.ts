@@ -1417,3 +1417,194 @@ test("executionArtifactMetadata exposes safe unified diffPreview and 409 conflic
   assert.equal(sentPayload.pullRequestUrl, "https://github.com/octo/sample/pull/12");
   assert.equal(sentPayload.pullRequestNumber, 12);
 });
+
+test("PR-resume replacement allows pull_request reconciled failures, preserves predecessor, enforces auth/concurrency, and keeps pre-PR restrictions", async () => {
+  const { remediationBranchName } = await import("../../src/remediation/remediation-attempt-identity.js");
+  const state = initialState();
+  const h = fakePrisma(state);
+  const baseCommitSha = "a".repeat(40);
+  const verifiedCommitSha = "81cc55b66ea4ed56275d4a9c9b4ee11318dbf1d7";
+  let snapshotRequests: Array<Record<string, unknown>> = [];
+  const fakeSnapshotReader = {
+    async readSnapshot(request: any) {
+      snapshotRequests.push(request);
+      return {
+        immutableRepositoryId: request.immutableRepositoryId,
+        baseRef: "main",
+        baseCommitSha,
+        filePath: request.filePath,
+        file: { content: null, contentBase64: null, blobSha: null, mode: null, fileType: null, isRegularFile: true }
+      };
+    }
+  };
+
+  // Create & prepare & approve original predecessor proposal
+  const setupRepo = new PrismaRemediationProposalRepository(h.prisma, fakeSnapshotReader);
+  const createdOrig = await setupRepo.create(createInput);
+  const origId = String(createdOrig.proposal.id);
+  await attachArtifact(h, origId);
+  await setupRepo.decide({ tenantId, remediationId: origId, identityUserId: identityId, decision: "approve" });
+  const origRow = state.remediations[0]!;
+  const origBranch = remediationBranchName(origId, origRow.approved_artifact_hash);
+  const origArtifactHash = origRow.approved_artifact_hash;
+  origRow.status = "failed";
+  origRow.branch_name = origBranch;
+
+  const execState = {
+    status: "reconciliation_resolved",
+    reconciliationOutcome: "failed",
+    stage: "pull_request",
+    commitSha: verifiedCommitSha as string | null,
+    branchName: origBranch as string | null,
+    pullRequestNumber: null as number | null,
+    hasCommitVerified: true,
+    hasBranchVerified: true,
+    hasPrVerified: false,
+    hasPrClose: false
+  };
+
+  const wrappedPrisma = {
+    ...h.prisma,
+    $queryRaw: async (strings: TemplateStringsArray, ...interpolations: unknown[]) => {
+      const sql = strings.join("?");
+      if (sql.includes("SELECT EXISTS") && sql.includes("AS eligible")) return [{ eligible: false }];
+      if (sql.includes("e.commit_sha AS \"commitSha\"")) {
+        const targetId = String(interpolations[0] ?? origId);
+        const targetRow = state.remediations.find((r) => r.id === targetId);
+        const expectedBranch = targetRow?.execution_artifact?.resumePullRequest?.branchName ?? origBranch;
+        const eligible = Boolean(targetRow &&
+          targetRow.status === "failed" &&
+          targetRow.approval_state === "approved" &&
+          execState.status === "reconciliation_resolved" &&
+          execState.reconciliationOutcome === "failed" &&
+          execState.stage === "pull_request" &&
+          execState.commitSha &&
+          execState.branchName === expectedBranch &&
+          !execState.pullRequestNumber &&
+          (execState.hasCommitVerified || Boolean(targetRow.execution_artifact?.resumePullRequest)) &&
+          (execState.hasBranchVerified || Boolean(targetRow.execution_artifact?.resumePullRequest)) &&
+          !execState.hasPrVerified &&
+          !execState.hasPrClose);
+        return eligible ? [{ commitSha: execState.commitSha }] : [];
+      }
+      if (sql.includes("renderedContentSha256")) {
+        const targetId = String(interpolations[0] ?? origId);
+        const targetRow = state.remediations.find((r) => r.id === targetId) ?? origRow;
+        return [{ renderedSha: targetRow.execution_artifact?.renderedContentSha256 ?? null }];
+      }
+      return (h.prisma as any).$queryRaw(strings, ...interpolations);
+    },
+    $transaction: async (cb: (tx: any) => Promise<unknown>) =>
+      (h.prisma as any).$transaction(async (tx: any) => {
+        const baseQueryRaw = tx.$queryRaw;
+        tx.$queryRaw = async (strings: TemplateStringsArray, ...interpolations: unknown[]) => {
+          const sql = strings.join("?");
+          if (sql.includes("SELECT EXISTS") && sql.includes("AS eligible")) return [{ eligible: false }];
+          if (sql.includes("e.commit_sha AS \"commitSha\"")) {
+            const targetId = String(interpolations[0] ?? origId);
+            const targetRow = state.remediations.find((r) => r.id === targetId);
+            const expectedBranch = targetRow?.execution_artifact?.resumePullRequest?.branchName ?? origBranch;
+            const eligible = Boolean(targetRow &&
+              targetRow.status === "failed" &&
+              targetRow.approval_state === "approved" &&
+              execState.status === "reconciliation_resolved" &&
+              execState.reconciliationOutcome === "failed" &&
+              execState.stage === "pull_request" &&
+              execState.commitSha &&
+              execState.branchName === expectedBranch &&
+              !execState.pullRequestNumber &&
+              (execState.hasCommitVerified || Boolean(targetRow.execution_artifact?.resumePullRequest)) &&
+              (execState.hasBranchVerified || Boolean(targetRow.execution_artifact?.resumePullRequest)) &&
+              !execState.hasPrVerified &&
+              !execState.hasPrClose);
+            return eligible ? [{ commitSha: execState.commitSha }] : [];
+          }
+          if (sql.includes("renderedContentSha256")) {
+            const targetId = String(interpolations[0] ?? origId);
+            const targetRow = state.remediations.find((r) => r.id === targetId) ?? origRow;
+            return [{ renderedSha: targetRow.execution_artifact?.renderedContentSha256 ?? null }];
+          }
+          return baseQueryRaw(strings, ...interpolations);
+        };
+        return cb(tx);
+      })
+  } as unknown as PrismaClient;
+
+  const repo = new PrismaRemediationProposalRepository(wrappedPrisma, fakeSnapshotReader);
+
+  // Non-PR stages or missing branch verification must still be rejected by replacement restrictions
+  execState.stage = "branch";
+  await assert.rejects(
+    repo.createReplacement({ tenantId, remediationId: origId, identityUserId: identityId, actorSubject: "user-1" }),
+    (e: unknown) => e instanceof RemediationProposalError && e.statusCode === 409
+  );
+  execState.stage = "pull_request";
+  execState.hasPrClose = true;
+  await assert.rejects(
+    repo.createReplacement({ tenantId, remediationId: origId, identityUserId: identityId, actorSubject: "user-1" }),
+    (e: unknown) => e instanceof RemediationProposalError && e.statusCode === 409
+  );
+  execState.hasPrClose = false;
+
+  // Unauthorized actor (viewer without remediation:approve) is rejected
+  state.memberRole = "viewer";
+  await assert.rejects(
+    repo.createReplacement({ tenantId, remediationId: origId, identityUserId: identityId, actorSubject: "user-1" }),
+    (e: unknown) => e instanceof RemediationProposalError && e.statusCode === 404
+  );
+  state.memberRole = "admin";
+
+  // Concurrent recovery calls serialize cleanly; one creates and the second replays idempotently
+  const [firstRes, secondRes] = await Promise.all([
+    repo.createReplacement({ tenantId, remediationId: origId, identityUserId: identityId, actorSubject: "user-1" }),
+    repo.createReplacement({ tenantId, remediationId: origId, identityUserId: identityId, actorSubject: "user-1" })
+  ]);
+  const recoveryId = String(firstRes.proposal.id);
+  assert.notEqual(recoveryId, origId);
+  assert.equal(secondRes.proposal.id, recoveryId);
+  assert.equal(firstRes.replayed, false);
+  assert.equal(secondRes.replayed, true);
+  assert.deepEqual((firstRes.proposal.plan as any).replacement.resumePullRequest, {
+    branchName: origBranch,
+    commitSha: verifiedCommitSha
+  });
+  assert.ok((snapshotRequests[0] as any)?.requireResumableBranch);
+  assert.equal((snapshotRequests[0] as any)?.requireAbsentBranch, undefined);
+
+  // Prepare & approve the recovery artifact in regular PR delivery mode
+  await repo.prepareExecutionArtifact({ tenantId, remediationId: recoveryId, identityUserId: identityId, pullRequestMode: "regular" });
+  const recoveryRow = state.remediations.find((r) => r.id === recoveryId)!;
+  assert.equal(recoveryRow.execution_artifact.pullRequestMode, "regular");
+  assert.deepEqual(recoveryRow.execution_artifact.resumePullRequest, { branchName: origBranch, commitSha: verifiedCommitSha });
+  const approved = await repo.decide({ tenantId, remediationId: recoveryId, identityUserId: identityId, decision: "approve" });
+  assert.deepEqual(approved, { kind: "decided", approvalState: "approved", status: "pending" });
+
+  // Original predecessor proposal, artifact, and approval remain preserved untouched
+  assert.equal(origRow.approved_artifact_hash, origArtifactHash);
+  assert.equal(origRow.status, "failed");
+  assert.equal(origRow.execution_artifact.resumePullRequest, undefined);
+
+  // Chained PR-resume recovery (origId -> recoveryId -> recovery2Id) when recoveryId also fails at pull_request and is reconciled
+  const approvedRecoveryRow = state.remediations.find((r) => r.id === recoveryId)!;
+  approvedRecoveryRow.status = "failed";
+  approvedRecoveryRow.branch_name = origBranch;
+  execState.hasCommitVerified = false;
+  execState.hasBranchVerified = false;
+  const secondHop = await repo.createReplacement({
+    tenantId,
+    remediationId: recoveryId,
+    identityUserId: identityId,
+    actorSubject: "user-1"
+  });
+  const recovery2Id = String(secondHop.proposal.id);
+  assert.notEqual(recovery2Id, recoveryId);
+  assert.deepEqual((secondHop.proposal.plan as any).replacement.resumePullRequest, {
+    branchName: origBranch,
+    commitSha: verifiedCommitSha
+  });
+  await repo.prepareExecutionArtifact({ tenantId, remediationId: recovery2Id, identityUserId: identityId, pullRequestMode: "regular" });
+  const recovery2Row = state.remediations.find((r) => r.id === recovery2Id)!;
+  assert.deepEqual(recovery2Row.execution_artifact.resumePullRequest, { branchName: origBranch, commitSha: verifiedCommitSha });
+  const approved2 = await repo.decide({ tenantId, remediationId: recovery2Id, identityUserId: identityId, decision: "approve" });
+  assert.deepEqual(approved2, { kind: "decided", approvalState: "approved", status: "pending" });
+});

@@ -381,16 +381,22 @@ export class CloudPilotApi {
       `/api/v1/remediation-proposals/${encodeURIComponent(proposalId)}`, config
     )).data.proposal;
   }
-  async prepareRemediationArtifact(proposalId: string): Promise<{ artifactHash: string; replayed: boolean }> {
+  async prepareRemediationArtifact(proposalId: string, pullRequestMode?: "regular" | "draft"): Promise<{ artifactHash: string; replayed: boolean }> {
     return (await this.client.post<{ artifactHash: string; replayed: boolean }>(
-      `/api/v1/remediation-proposals/${encodeURIComponent(proposalId)}/prepare-artifact`, {}
+      `/api/v1/remediation-proposals/${encodeURIComponent(proposalId)}/prepare-artifact`,
+      pullRequestMode ? { pullRequestMode } : {},
+      { timeout: 60_000 }
     )).data;
   }
   async recoverExpiredExecution(executionId: string): Promise<void> {
     await this.client.post(`/api/v1/remediation-executions/${encodeURIComponent(executionId)}/reconciliation/recover-expired`, {});
   }
   async createReplacementRemediation(proposalId: string): Promise<{ proposal: RemediationProposal; replayed: boolean }> {
-    return (await this.client.post(`/api/v1/remediation-proposals/${encodeURIComponent(proposalId)}/replacement`, {})).data;
+    return (await this.client.post(
+      `/api/v1/remediation-proposals/${encodeURIComponent(proposalId)}/replacement`,
+      {},
+      { timeout: 60_000 }
+    )).data;
   }
   async reconcileExecutionAsFailed(executionId: string): Promise<void> {
     const base = `/api/v1/remediation-executions/${encodeURIComponent(executionId)}/reconciliation`;
@@ -400,7 +406,11 @@ export class CloudPilotApi {
   async decideRemediationProposal(proposalId: string, decision: "approve" | "reject"): Promise<{
     remediationId: string; approvalState: string; status: string;
   }> {
-    return (await this.client.post(`/api/v1/remediation-proposals/${encodeURIComponent(proposalId)}/${decision}`)).data;
+    return (await this.client.post(
+      `/api/v1/remediation-proposals/${encodeURIComponent(proposalId)}/${decision}`,
+      undefined,
+      { timeout: 60_000 }
+    )).data;
   }
   async cancelRemediationProposal(proposalId: string): Promise<{
     remediationId: string; approvalState: string; status: string;

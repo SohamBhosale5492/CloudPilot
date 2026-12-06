@@ -45,6 +45,8 @@ interface CapabilityIssuer {
 interface ArtifactWriter {
   write(input: { context: TrustedClaimExecutionContext; capability: Parameters<ArtifactOnlyGitHubWriter["write"]>[0]["capability"];
     leaseGuard: ServerOwnedExecutionLeaseGuard; executionSession: RemediationExecutionSession; signal?: AbortSignal }): Promise<ArtifactOnlyGitHubWriteResult>;
+  verifyExistingCommit?(input: { context: TrustedClaimExecutionContext; capability: Parameters<ArtifactOnlyGitHubWriter["write"]>[0]["capability"];
+    leaseGuard: ServerOwnedExecutionLeaseGuard; signal?: AbortSignal }): Promise<ArtifactOnlyGitHubWriteResult>;
 }
 interface DraftPublisher {
   publish(input: Parameters<ArtifactOnlyGitHubDraftPrPublisher["publish"]>[0]): Promise<ArtifactOnlyDraftPullRequestResult>;
@@ -97,13 +99,26 @@ export class ArtifactOnlyExecutionOrchestrator {
     }
 
     let writeResult: ArtifactOnlyGitHubWriteResult;
-    try { writeResult = await this.writer.write({ context, capability, leaseGuard, executionSession, ...(signal ? { signal } : {}) }); }
-    catch {
-      const resolution = await executionSession.recordFailure("execution", "writer_unavailable").catch(() => "manual_review" as const);
-      return resolution === "manual_review"
-        ? { kind: "manual_review", stage: "write", code: "ambiguous_remote_operation", remediationId: context.remediationId,
-            proposalId: context.proposalId, artifactHash: context.artifactHash }
-        : failed("write", "writer_unavailable", lease.id);
+    if (context.resumePullRequest) {
+      if (!this.writer.verifyExistingCommit) {
+        await executionSession.recordFailure("execution", "writer_unavailable").catch(() => undefined);
+        return failed("write", "writer_unavailable", lease.id);
+      }
+      try {
+        writeResult = await this.writer.verifyExistingCommit({ context, capability, leaseGuard, ...(signal ? { signal } : {}) });
+      } catch {
+        await executionSession.recordFailure("execution", "writer_unavailable").catch(() => undefined);
+        return failed("write", "writer_unavailable", lease.id);
+      }
+    } else {
+      try { writeResult = await this.writer.write({ context, capability, leaseGuard, executionSession, ...(signal ? { signal } : {}) }); }
+      catch {
+        const resolution = await executionSession.recordFailure("execution", "writer_unavailable").catch(() => "manual_review" as const);
+        return resolution === "manual_review"
+          ? { kind: "manual_review", stage: "write", code: "ambiguous_remote_operation", remediationId: context.remediationId,
+              proposalId: context.proposalId, artifactHash: context.artifactHash }
+          : failed("write", "writer_unavailable", lease.id);
+      }
     }
     if (writeResult.kind === "manual_review") {
       try { await executionSession.requireManualReview("execution", writeResult.code); } catch { /* Intent remains the durable recovery fence. */ }
@@ -130,7 +145,8 @@ export class ArtifactOnlyExecutionOrchestrator {
             return failed("write", "rate_limited", lease.id, boundedRetryDelayForOutcome(writeResult.retryAfterMs));
           }
         }
-        const resolution = await executionSession.recordFailure("commit", writeResult.code).catch(() => "manual_review" as const);
+        const resolution = await executionSession.recordFailure(context.resumePullRequest ? "execution" : "commit", writeResult.code)
+          .catch(() => "manual_review" as const);
         if (resolution === "manual_review") return { kind: "manual_review", stage: "write",
           code: "ambiguous_remote_operation", remediationId: context.remediationId, proposalId: context.proposalId,
           artifactHash: context.artifactHash };
@@ -145,6 +161,13 @@ export class ArtifactOnlyExecutionOrchestrator {
     catch {
       return { kind: "manual_review", stage: "publish", code: "lease_lost_after_write", remediationId: context.remediationId,
         proposalId: context.proposalId, artifactHash: context.artifactHash, commitSha: writeResult.commitSha };
+    }
+    if (context.resumePullRequest) {
+      try { await executionSession.confirmResumedBranch({ capability, writeResult }); }
+      catch {
+        await executionSession.recordFailure("execution", "execution_conflict").catch(() => undefined);
+        return failed("write", "execution_conflict", lease.id);
+      }
     }
 
     let publishResult: ArtifactOnlyDraftPullRequestResult;
@@ -175,10 +198,17 @@ export class ArtifactOnlyExecutionOrchestrator {
         branchName: publishResult.branchName, reconciled: publishResult.reconciled });
     }
     if (publishResult.kind === "manual_review") {
-      try { await executionSession.requireManualReview("pull_request", publishResult.code, {
+      const persistedCode = (publishResult.code === "draft_pr_unsupported" || publishResult.code === "pull_request_validation_failed")
+        ? "github_write_rejected"
+        : publishResult.code;
+      try { await executionSession.requireManualReview("pull_request", persistedCode, {
         commitSha: writeResult.commitSha, branchName: publishResult.branchName,
         ...(publishResult.pullRequestNumber ? { pullRequestNumber: publishResult.pullRequestNumber } : {}),
-        ...(publishResult.pullRequestUrl ? { pullRequestUrl: publishResult.pullRequestUrl } : {})
+        ...(publishResult.pullRequestUrl ? { pullRequestUrl: publishResult.pullRequestUrl } : {}),
+        classification: publishResult.code,
+        ...(publishResult.httpStatus !== undefined ? { httpStatus: publishResult.httpStatus } : {}),
+        ...(publishResult.githubRequestId ? { githubRequestId: publishResult.githubRequestId } : {}),
+        ...(publishResult.validationSummary ? { validationSummary: publishResult.validationSummary } : {})
       }); } catch { /* Preserve the explicit manual-review return if persistence is unavailable. */ }
       return Object.freeze({ kind: "manual_review", stage: "publish", code: publishResult.code,
         remediationId: context.remediationId, proposalId: context.proposalId, artifactHash: context.artifactHash,

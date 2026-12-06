@@ -69,7 +69,54 @@ export function buildRequirementChange(model: ExpectedObservabilityModel, target
     const error = validateTelemetryTargetConfig(nextTarget);
     if (error) throw new Error(error);
   }
+  if (!originalId) {
+    const isSemanticDup = model.requirements.some((existing) => {
+      if (existing.signal !== requirement.signal) return false;
+      if (existing.signal === "metric" && requirement.signal === "metric") {
+        const exCfg = target.metricConfigs?.[existing.id];
+        return existing.metricName === requirement.metricName &&
+          exCfg?.serviceName === metricConfig?.serviceName &&
+          exCfg?.route === metricConfig?.route &&
+          (exCfg?.method ?? "").toUpperCase() === (metricConfig?.method ?? "").toUpperCase();
+      }
+      if (existing.signal === "health" && requirement.signal === "health") {
+        return existing.endpoint === requirement.endpoint && (existing.serviceName ?? "") === (requirement.serviceName ?? "");
+      }
+      if (existing.signal === "trace" && requirement.signal === "trace") {
+        return existing.serviceName === requirement.serviceName;
+      }
+      if (existing.signal === "log" && requirement.signal === "log") {
+        return (existing.serviceName ?? "") === (requirement.serviceName ?? "");
+      }
+      if (existing.signal === "alert" && requirement.signal === "alert") {
+        return existing.condition === requirement.condition && existing.severity === requirement.severity;
+      }
+      return false;
+    });
+    if (isSemanticDup) {
+      throw new Error("An equivalent requirement for this signal and target already exists.");
+    }
+  }
   return { model: { ...model, requirements: [...model.requirements.filter((item) => item.id !== originalId), requirement] }, target: nextTarget, targetChanged };
+}
+
+function summarizeRequirement(item: Requirement, target: ProjectTargetConfig): string {
+  if (item.signal === "metric") {
+    const cfg = target.metricConfigs?.[item.id];
+    const selector = cfg ? ` (${cfg.serviceName} · ${cfg.method ? `${cfg.method} ` : ""}${cfg.route} · min ${cfg.minimumCount})` : "";
+    return `${item.metricName ?? "metric"}${selector}`;
+  }
+  if (item.signal === "health") {
+    return `${item.serviceName ? `${item.serviceName} · ` : ""}HTTP ${item.endpoint ?? "/health"}`;
+  }
+  if (item.signal === "log") {
+    const fields = Array.isArray(item.fields) ? item.fields.join(", ") : "";
+    return `${item.serviceName ? `${item.serviceName} · ` : ""}fields: ${fields}`;
+  }
+  if (item.signal === "trace") {
+    return `Distributed tracing for ${item.serviceName ?? "service"}`;
+  }
+  return `${item.condition ?? "alert"} (${item.severity ?? "warning"})`;
 }
 
 export function RequirementEditor({ projectId, model: rawModel, targetConfig, canUpdate, onSaved }: Props) {
@@ -78,15 +125,16 @@ export function RequirementEditor({ projectId, model: rawModel, targetConfig, ca
   const target = asTarget(targetConfig);
   const [draft, setDraft] = useState<Draft>(blank);
   const [originalId, setOriginalId] = useState<string | undefined>();
+  const [formOpen, setFormOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [saved, setSaved] = useState(false);
-  useEffect(() => { setOriginalId(undefined); setDraft(blank()); }, [projectId]);
+  useEffect(() => { setOriginalId(undefined); setDraft(blank()); setFormOpen(false); }, [projectId]);
   const update = (field: keyof Draft, value: string) => setDraft((current) => ({ ...current, [field]: value }));
 
   function edit(item: Requirement) {
     const config = target.metricConfigs?.[item.id];
-    setOriginalId(item.id); setError(null); setSaved(false);
+    setOriginalId(item.id); setFormOpen(true); setError(null); setSaved(false);
     setDraft({ ...blank(), ...item, signal: item.signal,
       dimensions: Array.isArray(item.dimensions) ? item.dimensions.join(", ") : "",
       fields: Array.isArray(item.fields) ? item.fields.join(", ") : "",
@@ -104,7 +152,7 @@ export function RequirementEditor({ projectId, model: rawModel, targetConfig, ca
       // Save the evaluation configuration first so a new metric can never be scanned without its selectors.
       if (nextTarget) await api.saveProjectTargetConfig(projectId, nextTarget);
       await api.saveProjectExpectedModel(projectId, nextModel);
-      setOriginalId(undefined); setDraft(blank()); setSaved(true); onSaved();
+      setOriginalId(undefined); setDraft(blank()); setFormOpen(false); setSaved(true); onSaved();
     } catch (cause) { setError(getErrorMessage(cause)); }
     finally { setBusy(false); }
   }
@@ -120,25 +168,78 @@ export function RequirementEditor({ projectId, model: rawModel, targetConfig, ca
     const metricConfigs = { ...target.metricConfigs }; delete metricConfigs[item.id];
     void persist({ ...model, requirements: model.requirements.filter((entry) => entry.id !== item.id) }, item.signal === "metric" ? { ...target, metricConfigs } : undefined);
   }
-  const field = (label: string, key: keyof Draft, type = "text") => <label className="form-label d-block" key={key}>{label}<input className="form-control" type={type} value={draft[key]} onChange={(event) => update(key, event.target.value)} disabled={!canUpdate || busy} /></label>;
+  const field = (label: string, key: keyof Draft, type = "text", hint?: string) => (
+    <div className="mb-2" key={key}>
+      <label className="form-label d-block mb-0">
+        {label}
+        <input className="form-control" type={type} value={draft[key]} onChange={(event) => update(key, event.target.value)} disabled={!canUpdate || busy} />
+      </label>
+      {hint && <div className="form-text">{hint}</div>}
+    </div>
+  );
   return <section className="surface-panel mb-4" aria-labelledby="requirements-title">
-    <div className="section-heading"><div><h2 id="requirements-title">Observability requirements</h2><p>Review and maintain the expected model. New requirements are user confirmed, not inferred from absent telemetry.</p></div></div>
-    {!model ? <p>Create or discover an expected model first.</p> : <>
-      <p>Service model: <code>{model.serviceId}</code></p>
-      <ul>{model.requirements.map((item) => <li key={item.id}><code>{item.id}</code> — {item.signal} {canUpdate && <><button type="button" className="btn btn-sm btn-link" onClick={() => edit(item)} disabled={busy}>Edit</button><button type="button" className="btn btn-sm btn-link text-danger" onClick={() => remove(item)} disabled={busy}>Remove</button></>}</li>)}</ul>
-      {canUpdate && <div aria-label="Requirement form">
-        <h3>{originalId ? "Edit requirement" : "Add requirement"}</h3>
+    <div className="section-heading d-flex flex-wrap justify-content-between align-items-start gap-2">
+      <div>
+        <h2 id="requirements-title">Saved observability requirements</h2>
+        <p>Confirmed requirements evaluated during live scans. New requirements are user confirmed, not inferred from absent telemetry.</p>
+      </div>
+      {canUpdate && model && !formOpen && (
+        <button type="button" className="btn btn-sm btn-outline-primary" onClick={() => { setOriginalId(undefined); setDraft(blank()); setError(null); setFormOpen(true); }}>
+          Add custom requirement
+        </button>
+      )}
+    </div>
+    {!model ? <p>Discover and confirm at least one requirement above, or create a custom model to begin.</p> : <>
+      <p className="small text-muted">
+        Saved model: <code>{model.serviceId}</code> · <strong>{model.requirements.length}</strong> saved requirement(s)
+      </p>
+      <ul className="list-group mb-3">
+        {model.requirements.map((item) => {
+          const missingMetricCfg = item.signal === "metric" && !target.metricConfigs?.[item.id];
+          return (
+            <li key={item.id} className="list-group-item d-flex justify-content-between align-items-center flex-wrap gap-2">
+              <div>
+                <span className="badge text-bg-light border me-2">{item.signal}</span>
+                <strong>{summarizeRequirement(item, target)}</strong>{" "}
+                <code className="small text-muted">({item.id})</code>
+                {missingMetricCfg && (
+                  <span className="badge text-bg-warning ms-2">Missing evaluation config — click Edit or Reconcile above</span>
+                )}
+              </div>
+              {canUpdate && (
+                <div>
+                  <button type="button" className="btn btn-sm btn-link" onClick={() => edit(item)} disabled={busy}>Edit</button>
+                  <button type="button" className="btn btn-sm btn-link text-danger" onClick={() => remove(item)} disabled={busy}>Remove</button>
+                </div>
+              )}
+            </li>
+          );
+        })}
+      </ul>
+      {saved && <p className="text-success" role="status">Requirement saved. The next scan will use this model.</p>}
+      {canUpdate && formOpen && <div className="draft-box" aria-label="Requirement form">
+        <h3>{originalId ? "Edit requirement" : "Add custom requirement"}</h3>
         {field("Requirement ID", "id")}
         <label className="form-label d-block">Signal<select className="form-select" value={draft.signal} disabled={busy} onChange={(event) => update("signal", event.target.value)}>{["metric", "log", "trace", "health", "alert"].map((signal) => <option key={signal}>{signal}</option>)}</select></label>
-        {draft.signal === "metric" && <>{field("Prometheus metric name", "metricName")}{field("Metric label dimensions (comma separated)", "dimensions")}{field("Service label value", "serviceName")}{field("Route selector", "route")}{field("HTTP method selector (optional)", "method")}{field("Minimum activity in scan window (increase over window, e.g. 5m)", "minimumCount", "number")}{field("Maximum evidence age (milliseconds)", "maxEvidenceAgeMs", "number")}<p className="small text-muted">Evaluates Prometheus increase() over the scan collection window (300s) against complete scrape coverage. Existing idle metrics report inconclusive until sufficient recent activity is observed; missing series report gap.</p></>}
-        {draft.signal === "health" && <>{field("Service (optional)", "serviceName")}{field("HTTP endpoint", "endpoint")}</>}
-        {draft.signal === "trace" && field("Service", "serviceName")}
-        {draft.signal === "log" && <>{field("Service (optional)", "serviceName")}{field("Required log fields (comma separated)", "fields")}</>}
-        {draft.signal === "alert" && <>{field("Alert condition", "condition")}<label className="form-label d-block">Associated signal<select className="form-select" value={draft.associatedSignal} onChange={(event) => update("associatedSignal", event.target.value)}>{["metric", "log", "trace", "health"].map((signal) => <option key={signal}>{signal}</option>)}</select></label><label className="form-label d-block">Severity<select className="form-select" value={draft.severity} onChange={(event) => update("severity", event.target.value)}><option>warning</option><option>critical</option></select></label></>}
+        {draft.signal === "metric" && <>
+          {field("Prometheus metric name", "metricName", "text", "Exact metric exported by your service (e.g. store_orders_placed_total).")}
+          {field("Metric label dimensions (comma separated)", "dimensions", "text", "Prometheus labels on the metric (e.g. service, route, method).")}
+          {field("Service label value", "serviceName", "text", "Service selector matching the service label (e.g. order-service).")}
+          {field("Route selector", "route", "text", "HTTP route path label value (must start with /, e.g. /orders).")}
+          {field("HTTP method selector (optional)", "method", "text", "HTTP verb label value (e.g. POST or GET).")}
+          {field("Minimum activity in scan window (increase over window, e.g. 5m)", "minimumCount", "number", "Minimum counter increase required during the 300s scan window.")}
+          {field("Maximum evidence age (milliseconds)", "maxEvidenceAgeMs", "number", "How recent the metric sample must be (e.g. 60000 or 300000 ms).")}
+          <p className="small text-muted">Evaluates Prometheus increase() over the scan collection window (300s) against complete scrape coverage. Existing idle metrics report inconclusive until sufficient recent activity is observed; missing series report gap.</p>
+        </>}
+        {draft.signal === "health" && <>{field("Service (optional)", "serviceName")}{field("HTTP endpoint", "endpoint", "text", "Path probed on the service health URL (e.g. /ready or /health).")}</>}
+        {draft.signal === "trace" && field("Service", "serviceName", "text", "Service name reported in Jaeger traces (e.g. order-service).")}
+        {draft.signal === "log" && <>{field("Service (optional)", "serviceName")}{field("Required log fields (comma separated)", "fields", "text", "JSON keys required in Loki log entries (e.g. timestamp, level, service, message, correlation_id).")}</>}
+        {draft.signal === "alert" && <>{field("Alert condition", "condition", "text", "PromQL expression expected in Prometheus rules (e.g. up{job=\"order-service\"} == 0).")}<label className="form-label d-block">Associated signal<select className="form-select" value={draft.associatedSignal} onChange={(event) => update("associatedSignal", event.target.value)}>{["metric", "log", "trace", "health"].map((signal) => <option key={signal}>{signal}</option>)}</select></label><label className="form-label d-block">Severity<select className="form-select" value={draft.severity} onChange={(event) => update("severity", event.target.value)}><option>warning</option><option>critical</option></select></label></>}
         {error && <div className="alert alert-danger" role="alert">{error}</div>}
         <button className="btn btn-primary" type="button" onClick={submit} disabled={busy}>{busy ? "Saving…" : originalId ? "Save requirement" : "Add requirement"}</button>
-        {originalId && <button className="btn btn-outline-secondary ms-2" type="button" onClick={() => { setOriginalId(undefined); setDraft(blank()); }}>Cancel edit</button>}
-        {saved && <p className="text-success" role="status">Requirement saved. The next scan will use this model.</p>}
+        <button className="btn btn-outline-secondary ms-2" type="button" onClick={() => { setOriginalId(undefined); setDraft(blank()); setFormOpen(false); setError(null); }}>
+          {originalId ? "Cancel edit" : "Cancel"}
+        </button>
       </div>}
     </>}
   </section>;

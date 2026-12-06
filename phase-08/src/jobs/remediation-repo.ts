@@ -171,7 +171,9 @@ export class RemediationJobRepository implements RemediationJobStore {
               organizationId: Prisma.sql`r.organization_id`, repositoryId: Prisma.sql`r.github_repository_id`,
               requirementId: Prisma.sql`r.plan_snapshot #>> '{finding,requirementId}'`,
               filePath: Prisma.sql`r.plan_snapshot #>> '{patch,filePath}'`, attemptId: Prisma.sql`r.id`,
-              reviewedPredecessorId: Prisma.sql`r.plan_snapshot #>> '{replacement,proposalId}'`
+              reviewedPredecessorId: Prisma.sql`r.plan_snapshot #>> '{replacement,proposalId}'`,
+              resumeBranchName: Prisma.sql`r.plan_snapshot #>> '{replacement,resumePullRequest,branchName}'`,
+              resumeCommitSha: Prisma.sql`r.plan_snapshot #>> '{replacement,resumePullRequest,commitSha}'`
             })}
             AND NOT EXISTS (
               SELECT 1 FROM remediation_executions e

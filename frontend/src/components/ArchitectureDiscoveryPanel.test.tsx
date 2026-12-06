@@ -400,4 +400,74 @@ describe("ArchitectureDiscoveryPanel", () => {
     expect(screen.getAllByText(/cloudpilot-testing-org\/organization-test-app/).length).toBeGreaterThanOrEqual(1);
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
+
+  it("reconciles missing metric evaluation configs for existing saved requirements without duplicating requirements and preserves metricConfigs when suggested URLs fail policy", async () => {
+    const existingModel = {
+      schemaVersion: "cloudpilot.expected-observability.v1",
+      serviceId: "api-gateway",
+      requirements: [
+        { id: "order-service-store-orders-placed-total", signal: "metric", metricName: "store_orders_placed_total", dimensions: ["service", "route", "method", "status"] }
+      ]
+    };
+    const existingTarget = {
+      prometheusBaseUrl: "http://127.0.0.1:9090/"
+    };
+    api.getLatestProjectDiscovery.mockResolvedValue({
+      discoveredAt: "2026-12-06T17:00:00Z",
+      freshness: { state: "up_to_date", reason: "Up to date" },
+      snapshot: {
+        engineVersion: "cloudpilot.discovery.v2",
+        status: "success",
+        sourceDigest: "d".repeat(64),
+        repository: { owner: "Bhosalesoham675", name: "cloudpilot-demo-store-practice", private: true, branch: "main", defaultBranch: "main", commitSha: "f".repeat(40), githubRepositoryId: "1" },
+        technologies: { languages: ["TypeScript"], runtimes: ["Node.js"], frameworks: ["Express"], packageManagers: ["npm"], deploymentTypes: ["Docker Compose"], entryPoints: [], manifests: [], fullSourceAnalysisSupported: true, unsupportedEcosystemNotes: [], evidence: [] },
+        services: [],
+        architecture: { status: "success", model: { schemaVersion: "cloudpilot.architecture.v1", services: [{ id: "compose:order-service", name: "order-service", workloadType: "compose-service", ports: [], dependencies: [], source: { file: "docker-compose.yml", format: "docker-compose" } }], resources: [] }, diagnostics: [] },
+        sourceAnalysis: { status: "success", sourceDigest: "d".repeat(64), serviceName: "order-service", routes: [], expectedModel: { schemaVersion: "cloudpilot.expected-observability.v1", serviceId: "order-service", requirements: [] }, metricConfigs: {}, evidenceByRequirement: {}, findings: [], diagnostics: [] },
+        facts: [],
+        recommendations: [
+          {
+            id: "order-service-store-orders-placed-total",
+            signal: "metric",
+            serviceName: "order-service",
+            title: "order-service: store_orders_placed_total (POST /orders)",
+            rationale: "Detected counter",
+            confidence: "medium",
+            selectedByDefault: true,
+            requirement: { id: "order-service-store-orders-placed-total", signal: "metric", metricName: "store_orders_placed_total", dimensions: ["service", "route", "method", "status"] },
+            metricConfig: { serviceName: "order-service", route: "/orders", method: "POST", minimumCount: 1, maxEvidenceAgeMs: 60000 },
+            evidence: [],
+            humanInputsNeeded: []
+          }
+        ],
+        sourceEvidence: [],
+        suggestedTargetConfig: { prometheusBaseUrl: "http://localhost:9090", metricConfigs: {} },
+        humanInputs: [],
+        diagnostics: []
+      }
+    });
+
+    const onSaved = vi.fn();
+    render(<ArchitectureDiscoveryPanel projectId="p1" existingExpectedModel={existingModel} existingTargetConfig={existingTarget} canUpdate onSaved={onSaved} />);
+
+    expect(await screen.findByText(/Missing evaluation config \(order-service-store-orders-placed-total\)/)).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Max evidence age (ms)"), { target: { value: "300000" } });
+    fireEvent.click(screen.getByRole("button", { name: "Confirm selected requirements" }));
+
+    await waitFor(() => expect(api.saveProjectTargetConfig).toHaveBeenCalledWith("p1", expect.objectContaining({
+      prometheusBaseUrl: "http://127.0.0.1:9090/",
+      metricConfigs: {
+        "order-service-store-orders-placed-total": {
+          serviceName: "order-service",
+          route: "/orders",
+          method: "POST",
+          minimumCount: 1,
+          maxEvidenceAgeMs: 300000
+        }
+      }
+    })));
+    expect(api.mergeProjectExpectedModel).not.toHaveBeenCalled();
+    expect(api.saveProjectExpectedModel).not.toHaveBeenCalled();
+    expect(onSaved).toHaveBeenCalledTimes(1);
+  });
 });

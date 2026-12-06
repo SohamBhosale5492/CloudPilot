@@ -42,14 +42,14 @@ const artifact = renderExecutionArtifact({
   snapshot: { immutableRepositoryId: s.repo, baseRef: "main", baseCommitSha: baseSha, filePath: path,
     file: { content: original, contentBase64: Buffer.from(original).toString("base64"), blobSha: originalBlobSha,
       mode: "100644", fileType: "blob", isRegularFile: true } },
-  createdAt: new Date("2026-11-06T00:00:00.000Z")
+  createdAt: new Date("2026-11-06T00:00:00.000Z"), pullRequestMode: "draft"
 });
 const createArtifact = renderExecutionArtifact({
   scope: { proposalId: lease.id, tenantId: lease.tenantId, organizationId: s.org, projectId: lease.projectId,
     repositoryBindingId: s.binding, githubRepositoryId: s.repo, installationRecordId: s.installationRecord, planHash },
   finding, snapshot: { immutableRepositoryId: s.repo, baseRef: "main", baseCommitSha: baseSha, filePath: path,
     file: { content: null, contentBase64: null, blobSha: null, mode: null, fileType: null, isRegularFile: true } },
-  createdAt: new Date("2026-11-06T00:00:00.000Z")
+  createdAt: new Date("2026-11-06T00:00:00.000Z"), pullRequestMode: "draft"
 });
 const rendered = artifact.artifact.renderedContent;
 const renderedBlobSha = gitBlobSha(rendered);
@@ -90,7 +90,8 @@ function setup(options: { sourceExists?: boolean; sourceContent?: string; baseRe
   rateLimitPost?: "blob" | "tree" | "commit"; rateLimitRef?: boolean; forbiddenRef?: boolean;
   rateLimitRetryAfterSeconds?: number; retriesLeft?: number;
   invalidateLeaseAfterBranch?: boolean; invalidateLeaseOnPrCreate?: boolean; invalidateBeforePrCreate?: boolean;
-  invalidateLeaseBeforeClose?: boolean; now?: () => number } = {}) {
+  invalidateLeaseBeforeClose?: boolean; prCreateError?: { status: number; message: string; requestId?: string; errors?: Array<Record<string, unknown>> };
+  existingBranchName?: string; prListOverride?: Array<{ number: number; draft: boolean; state: "open" | "closed"; headSha?: string; baseSha?: string }>; now?: () => number } = {}) {
   const clock = options.now ?? Date.now;
   const selectedArtifact = options.operation === "create" ? createArtifact : artifact;
   const writtenContent = selectedArtifact.artifact.renderedContent;
@@ -113,7 +114,7 @@ function setup(options: { sourceExists?: boolean; sourceContent?: string; baseRe
   const sqlWrites: string[] = [];
   let currentBaseSha = options.baseRefSha ?? baseSha;
   let branchSha: string | null = options.existingBranchSha ?? null;
-  let branchName = ""; let branchPosts = 0; let prPosts = 0; let closePosts = 0; let prLookupSeen = false;
+  let branchName = options.existingBranchName ?? ""; let branchPosts = 0; let prPosts = 0; let closePosts = 0; let prLookupSeen = false;
   let pullRequest: { number: number; draft: boolean; state: "open" | "closed"; head: { ref: string; sha: string; repo: { id: string; } };
     base: { ref: string; sha: string; repo: { id: string; } }; html_url: string } | null = null;
   const buildPr = (headSha: string, baseShaValue: string) => ({ number: 41, draft: true, state: "open" as const,
@@ -122,7 +123,7 @@ function setup(options: { sourceExists?: boolean; sourceContent?: string; baseRe
   const rawPr = (pr: NonNullable<typeof pullRequest>) =>
     `{"number":${pr.number},"draft":${pr.draft},"state":"${pr.state}","head":{"ref":"${pr.head.ref}","sha":"${pr.head.sha}","repo":{"id":${s.repo}}},` +
     `"base":{"ref":"${pr.base.ref}","sha":"${pr.base.sha}","repo":{"id":${s.repo}}},"html_url":"${pr.html_url}"}`;
-  let blobPersisted = options.ambiguousPost === "blob" && !options.missingBlobAfterAmbiguous;
+  let blobPersisted = (options.ambiguousPost === "blob" && !options.missingBlobAfterAmbiguous) || options.existingBranchSha === commitSha;
   let failAuditWrites = false;
   const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input); const method = init?.method ?? "GET"; calls.push(`${method} ${url}`);
@@ -196,6 +197,7 @@ function setup(options: { sourceExists?: boolean; sourceContent?: string; baseRe
     }
     if (url.includes("/pulls?") && method === "GET") {
       prLookupSeen = true;
+      if (options.prListOverride) { const list = options.prListOverride.map((entry) => ({ number: entry.number, draft: entry.draft, state: entry.state, head: { ref: branchName, sha: entry.headSha ?? commitSha, repo: { id: s.repo } }, base: { ref: "main", sha: entry.baseSha ?? baseSha, repo: { id: s.repo } }, html_url: `https://github.com/octo/demo/pull/${entry.number}` })); return json(list, 200, `[${list.map((pr) => rawPr(pr)).join(",")}]`); }
       const raw = pullRequest ? `[${rawPr(pullRequest)}]` : "[]";
       return json(pullRequest ? [pullRequest] : [], 200, raw);
     }
@@ -203,7 +205,9 @@ function setup(options: { sourceExists?: boolean; sourceContent?: string; baseRe
       prPosts++;
       const body = JSON.parse(String(init?.body)) as { head: string; base: string; title: string; body: string; draft: boolean };
       requestBodies.push({ url, body });
+      if (options.prCreateError) { return new Response(JSON.stringify({ message: options.prCreateError.message, ...(options.prCreateError.errors ? { errors: options.prCreateError.errors } : {}) }), { status: options.prCreateError.status, headers: { "content-type": "application/json", ...(options.prCreateError.requestId ? { "x-github-request-id": options.prCreateError.requestId } : {}) } }); }
       pullRequest = buildPr(options.prHeadSha ?? commitSha, options.prBaseSha ?? currentBaseSha);
+      pullRequest.draft = body.draft;
       pullRequest.head.ref = body.head;
       pullRequest.base.ref = body.base;
       if (options.moveBaseDuringPrCreate) currentBaseSha = "a".repeat(40);
@@ -304,6 +308,10 @@ function setup(options: { sourceExists?: boolean; sourceContent?: string; baseRe
         repositoryBindingId: db.remediation.repositoryBindingId, installationRecordId: s.installationRecord,
         githubRepositoryId: db.remediation.githubRepositoryId, artifactHash: db.remediation.executionArtifactHash,
         baseRef: "main", baseCommitSha: baseSha }];
+      if (sql.includes("execution_artifact->'resumePullRequest'")) {
+        const rpr = (db.remediation.executionArtifact as Record<string, any> | null)?.resumePullRequest;
+        return [{ matched: Boolean(rpr && rpr.branchName === values[0] && rpr.commitSha === values[1]) }];
+      }
       if (sql.includes("FROM remediations")) return [{ ...db.remediation }];
       if (sql.includes("cloudpilot_lock_active_organization") || sql.includes("cloudpilot_lock_scoped_finding") ||
           sql.includes("cloudpilot_lock_active_binding_installation")) return [{ locked: true }];
@@ -322,6 +330,7 @@ function setup(options: { sourceExists?: boolean; sourceContent?: string; baseRe
         return 1;
       }
       if (sql.includes("UPDATE remediation_executions") && executionRow) {
+        if (sql.includes("SET status = 'branch_verified'")) { executionRow.status = "branch_verified"; executionRow.stage = "branch"; executionRow.commitSha = values[0]; executionRow.branchName = values[1]; executionRow.version = BigInt(executionRow.version) + 1n; return 1; }
         if (sql.includes("SET status = ?")) executionRow.status = values[0];
         if (sql.includes("SET stage = ?")) executionRow.stage = values[0];
         else if (sql.includes("SET status = ?")) executionRow.stage = values[1];
@@ -1191,4 +1200,289 @@ test("commit verification reuses the already-verified tree without repeating fla
   assert.ok(commitPostIndex >= 0);
   const treeReadsAfterCommit = h.calls.slice(commitPostIndex + 1).filter((call) => call.includes("/git/trees/"));
   assert.deepEqual(treeReadsAfterCommit, []);
+});
+
+test("defaults newly rendered artifacts to regular PR delivery (draft: false) and preserves legacy artifacts as draft", async () => {
+  const regularSealed = renderExecutionArtifact({
+    scope: { proposalId: lease.id, tenantId: lease.tenantId, organizationId: s.org, projectId: lease.projectId,
+      repositoryBindingId: s.binding, githubRepositoryId: s.repo, installationRecordId: s.installationRecord, planHash },
+    finding,
+    snapshot: { immutableRepositoryId: s.repo, baseRef: "main", baseCommitSha: baseSha, filePath: path,
+      file: { content: original, contentBase64: Buffer.from(original).toString("base64"), blobSha: originalBlobSha,
+        mode: "100644", fileType: "blob", isRegularFile: true } },
+    createdAt: new Date("2026-11-06T00:00:00.000Z")
+  });
+  assert.equal(regularSealed.artifact.pullRequestMode, "regular");
+
+  const h = setup();
+  h.db.remediation.executionArtifact = regularSealed.artifact;
+  h.db.remediation.executionArtifactHash = regularSealed.artifactHash;
+  h.db.remediation.approvedArtifactHash = regularSealed.artifactHash;
+
+  const capability = await h.capabilities.issue(lease);
+  assert.ok(capability);
+  assert.equal(capability.pullRequestMode, "regular");
+  const context = await h.contexts.prepare(lease);
+  assert.ok(context);
+  assert.equal(context.pullRequestMode, "regular");
+  const session = await h.persistence.start(lease, context);
+  assert.ok(session);
+  const guard = h.capabilities.leaseGuardFor(capability);
+  assert.ok(guard);
+  const writeResult = await new ArtifactOnlyGitHubWriter(h.capabilities).write({ context, capability, leaseGuard: guard, executionSession: session });
+  assert.equal(writeResult.kind, "committed");
+  const pubResult = await new ArtifactOnlyGitHubDraftPrPublisher(h.capabilities).publish({
+    writeResult, capability, leaseGuard: guard, executionSession: session
+  });
+  assert.equal(pubResult.kind, "draft_pull_request");
+  const prPost = h.requestBodies.find((entry) => entry.url.endsWith("/pulls"));
+  assert.ok(prPost);
+  assert.equal((prPost.body as { draft?: boolean }).draft, false);
+
+  // Legacy artifact without pullRequestMode stays "draft"
+  const legacyArtifact = { ...regularSealed.artifact };
+  delete (legacyArtifact as { pullRequestMode?: string }).pullRequestMode;
+  const { sealExecutionArtifact } = await import("../../src/remediation/execution-artifact.js");
+  const legacySealed = sealExecutionArtifact(legacyArtifact);
+  const hLegacy = setup();
+  hLegacy.db.remediation.executionArtifact = legacySealed.artifact;
+  hLegacy.db.remediation.executionArtifactHash = legacySealed.artifactHash;
+  hLegacy.db.remediation.approvedArtifactHash = legacySealed.artifactHash;
+  const legacyCtx = await hLegacy.contexts.prepare(lease);
+  assert.ok(legacyCtx);
+  assert.equal(legacyCtx.pullRequestMode, "draft");
+});
+
+test("classifies 422 draft-unsupported vs generic 422 validation failure with sanitized metadata while preserving PR reconciliation", async () => {
+  const hDraftErr = setup({
+    prCreateError: {
+      status: 422,
+      message: "Draft pull requests are not supported for this repository",
+      requestId: "REQ-DRAFT-422"
+    }
+  });
+  const cap1 = await hDraftErr.capabilities.issue(lease);
+  assert.ok(cap1);
+  const ctx1 = await hDraftErr.contexts.prepare(lease);
+  assert.ok(ctx1);
+  const sess1 = await hDraftErr.persistence.start(lease, ctx1);
+  assert.ok(sess1);
+  const guard1 = hDraftErr.capabilities.leaseGuardFor(cap1)!;
+  const write1 = await new ArtifactOnlyGitHubWriter(hDraftErr.capabilities).write({ context: ctx1, capability: cap1, leaseGuard: guard1, executionSession: sess1 });
+  assert.equal(write1.kind, "committed");
+  const pub1 = await new ArtifactOnlyGitHubDraftPrPublisher(hDraftErr.capabilities).publish({
+    writeResult: write1, capability: cap1, leaseGuard: guard1, executionSession: sess1
+  });
+  assert.equal(pub1.kind, "manual_review");
+  if (pub1.kind === "manual_review") {
+    assert.equal(pub1.code, "draft_pr_unsupported");
+    assert.equal(pub1.httpStatus, 422);
+    assert.equal(pub1.githubRequestId, "REQ-DRAFT-422");
+  }
+
+  const hGeneric422 = setup({
+    prCreateError: {
+      status: 422,
+      message: "Validation Failed: base is invalid",
+      requestId: "REQ-VAL-422"
+    }
+  });
+  const cap2 = await hGeneric422.capabilities.issue(lease);
+  assert.ok(cap2);
+  const ctx2 = await hGeneric422.contexts.prepare(lease);
+  assert.ok(ctx2);
+  const sess2 = await hGeneric422.persistence.start(lease, ctx2);
+  assert.ok(sess2);
+  const guard2 = hGeneric422.capabilities.leaseGuardFor(cap2)!;
+  const write2 = await new ArtifactOnlyGitHubWriter(hGeneric422.capabilities).write({ context: ctx2, capability: cap2, leaseGuard: guard2, executionSession: sess2 });
+  assert.equal(write2.kind, "committed");
+  const pub2 = await new ArtifactOnlyGitHubDraftPrPublisher(hGeneric422.capabilities).publish({
+    writeResult: write2, capability: cap2, leaseGuard: guard2, executionSession: sess2
+  });
+  assert.equal(pub2.kind, "manual_review");
+  if (pub2.kind === "manual_review") {
+    assert.equal(pub2.code, "pull_request_validation_failed");
+    assert.equal(pub2.httpStatus, 422);
+    assert.equal(pub2.githubRequestId, "REQ-VAL-422");
+  }
+});
+
+test("PR-resume recovery executes only PR creation (zero blob/tree/commit/branch mutations) for regular and draft modes", async () => {
+  const { remediationBranchName } = await import("../../src/remediation/remediation-attempt-identity.js");
+  const { ArtifactOnlyExecutionOrchestrator } = await import("../../src/remediation/artifact-only-execution-orchestrator.js");
+  const predecessorProposalId = "00000000-0000-4000-8000-000000000099";
+  const predecessorArtifactHash = "f".repeat(64);
+  const resumedBranch = remediationBranchName(predecessorProposalId, predecessorArtifactHash);
+
+  for (const mode of ["regular", "draft"] as const) {
+    const resumeSnapshot = {
+      ...planSnapshot,
+      replacement: {
+        proposalId: predecessorProposalId,
+        artifactHash: predecessorArtifactHash,
+        baseRef: "main",
+        baseCommitSha: baseSha,
+        resumePullRequest: { branchName: resumedBranch, commitSha }
+      }
+    };
+    const resumePlanHash = createHash("sha256").update(JSON.stringify(resumeSnapshot), "utf8").digest("hex");
+    const resumeSealed = renderExecutionArtifact({
+      scope: { proposalId: lease.id, tenantId: lease.tenantId, organizationId: s.org, projectId: lease.projectId,
+        repositoryBindingId: s.binding, githubRepositoryId: s.repo, installationRecordId: s.installationRecord, planHash: resumePlanHash },
+      finding,
+      snapshot: { immutableRepositoryId: s.repo, baseRef: "main", baseCommitSha: baseSha, filePath: path,
+        file: { content: original, contentBase64: Buffer.from(original).toString("base64"), blobSha: originalBlobSha,
+          mode: "100644", fileType: "blob", isRegularFile: true } },
+      createdAt: new Date("2026-11-06T00:00:00.000Z"),
+      pullRequestMode: mode,
+      resumePullRequest: { branchName: resumedBranch, commitSha }
+    });
+
+    const h = setup({ existingBranchName: resumedBranch, existingBranchSha: commitSha });
+    h.db.remediation.planHash = resumePlanHash;
+    h.db.remediation.planSnapshot = resumeSnapshot;
+    h.db.remediation.executionArtifact = resumeSealed.artifact;
+    h.db.remediation.executionArtifactHash = resumeSealed.artifactHash;
+    h.db.remediation.approvedArtifactHash = resumeSealed.artifactHash;
+
+    const orchestrator = new ArtifactOnlyExecutionOrchestrator(
+      h.contexts,
+      h.capabilities,
+      new ArtifactOnlyGitHubWriter(h.capabilities),
+      new ArtifactOnlyGitHubDraftPrPublisher(h.capabilities),
+      h.persistence
+    );
+    const outcome = await orchestrator.execute(lease);
+    assert.equal(outcome.kind, "draft_pull_request");
+    if (outcome.kind === "draft_pull_request") {
+      assert.equal(outcome.branchName, resumedBranch);
+      assert.equal(outcome.commitSha, commitSha);
+      assert.equal(outcome.pullRequestNumber, 41);
+    }
+
+    const writeCalls = h.calls.filter((c) => c.startsWith("POST ") || c.startsWith("PATCH "));
+    assert.deepEqual(writeCalls, ["POST https://api.github.com/repos/octo/demo/pulls"]);
+    const prBody = h.requestBodies.find((r) => r.url.endsWith("/pulls"))?.body as { draft?: boolean; head?: string; base?: string };
+    assert.equal(prBody.draft, mode === "draft");
+    assert.equal(prBody.head, resumedBranch);
+    assert.equal(prBody.base, "main");
+    assert.deepEqual(h.journal.map((j) => `${j.eventType}:${j.stage}`), [
+      "execution_started:execution",
+      "request_intent:pull_request",
+      "remote_result_verified:pull_request",
+      "execution_completed:pull_request"
+    ]);
+  }
+});
+
+test("PR-resume fails safely without falling back to write on missing/changed branch, extra tree delta, stale base, existing open/closed PR, or direct writer.write", async () => {
+  const { remediationBranchName } = await import("../../src/remediation/remediation-attempt-identity.js");
+  const { ArtifactOnlyExecutionOrchestrator } = await import("../../src/remediation/artifact-only-execution-orchestrator.js");
+  const predecessorProposalId = "00000000-0000-4000-8000-000000000099";
+  const predecessorArtifactHash = "f".repeat(64);
+  const resumedBranch = remediationBranchName(predecessorProposalId, predecessorArtifactHash);
+  const resumeSnapshot = {
+    ...planSnapshot,
+    replacement: {
+      proposalId: predecessorProposalId,
+      artifactHash: predecessorArtifactHash,
+      baseRef: "main",
+      baseCommitSha: baseSha,
+      resumePullRequest: { branchName: resumedBranch, commitSha }
+    }
+  };
+  const resumePlanHash = createHash("sha256").update(JSON.stringify(resumeSnapshot), "utf8").digest("hex");
+  const resumeSealed = renderExecutionArtifact({
+    scope: { proposalId: lease.id, tenantId: lease.tenantId, organizationId: s.org, projectId: lease.projectId,
+      repositoryBindingId: s.binding, githubRepositoryId: s.repo, installationRecordId: s.installationRecord, planHash: resumePlanHash },
+    finding,
+    snapshot: { immutableRepositoryId: s.repo, baseRef: "main", baseCommitSha: baseSha, filePath: path,
+      file: { content: original, contentBase64: Buffer.from(original).toString("base64"), blobSha: originalBlobSha,
+        mode: "100644", fileType: "blob", isRegularFile: true } },
+    createdAt: new Date("2026-11-06T00:00:00.000Z"),
+    pullRequestMode: "regular",
+    resumePullRequest: { branchName: resumedBranch, commitSha }
+  });
+  function mount(h: ReturnType<typeof setup>) {
+    h.db.remediation.planHash = resumePlanHash;
+    h.db.remediation.planSnapshot = resumeSnapshot;
+    h.db.remediation.executionArtifact = resumeSealed.artifact;
+    h.db.remediation.executionArtifactHash = resumeSealed.artifactHash;
+    h.db.remediation.approvedArtifactHash = resumeSealed.artifactHash;
+    return h;
+  }
+
+  // 1) Direct writer.write() on a PR-resume artifact must be refused before any network request
+  const directWrite = mount(setup({ existingBranchName: resumedBranch, existingBranchSha: commitSha }));
+  const directCtx = (await directWrite.contexts.prepare(lease))!;
+  const directCap = (await directWrite.capabilities.issue(lease))!;
+  const directSess = (await directWrite.persistence.start(lease, directCtx))!;
+  const directRes = await new ArtifactOnlyGitHubWriter(directWrite.capabilities).write({
+    context: directCtx, capability: directCap, leaseGuard: directWrite.capabilities.leaseGuardFor(directCap)!, executionSession: directSess
+  });
+  assert.equal(directRes.kind, "failed");
+  if (directRes.kind === "failed") assert.equal(directRes.code, "invalid_trust_input");
+  assert.equal(directWrite.calls.some((c) => c.startsWith("POST ")), false);
+
+  // 2) Missing branch, wrong branch SHA, extra commit delta, wrong parent, and stale base fail cleanly with zero POSTs
+  for (const opts of [
+    { existingBranchName: resumedBranch },
+    { existingBranchName: resumedBranch, existingBranchSha: priorCommitSha },
+    { existingBranchName: resumedBranch, existingBranchSha: commitSha, extraDelta: true },
+    { existingBranchName: resumedBranch, existingBranchSha: commitSha, unexpectedParent: true },
+    { existingBranchName: resumedBranch, existingBranchSha: commitSha, baseRefSha: priorCommitSha }
+  ]) {
+    const h = mount(setup(opts));
+    const orchestrator = new ArtifactOnlyExecutionOrchestrator(
+      h.contexts, h.capabilities, new ArtifactOnlyGitHubWriter(h.capabilities),
+      new ArtifactOnlyGitHubDraftPrPublisher(h.capabilities), h.persistence
+    );
+    const res = await orchestrator.execute(lease);
+    assert.equal(res.kind, "failed");
+    assert.equal(h.calls.some((c) => c.startsWith("POST ") || c.startsWith("PATCH ")), false);
+  }
+
+  // 3) Existing open or closed/merged PR routes to manual_review (pull_request_conflict) with zero POST/PATCH calls
+  for (const state of ["open", "closed"] as const) {
+    const h = mount(setup({
+      existingBranchName: resumedBranch,
+      existingBranchSha: commitSha,
+      prListOverride: [{ number: 77, draft: false, state }]
+    }));
+    const orchestrator = new ArtifactOnlyExecutionOrchestrator(
+      h.contexts, h.capabilities, new ArtifactOnlyGitHubWriter(h.capabilities),
+      new ArtifactOnlyGitHubDraftPrPublisher(h.capabilities), h.persistence
+    );
+    const res = await orchestrator.execute(lease);
+    assert.equal(res.kind, "manual_review");
+    if (res.kind === "manual_review") {
+      assert.equal(res.code, "pull_request_conflict");
+      assert.equal(res.pullRequestNumber, 77);
+    }
+    assert.equal(h.calls.some((c) => c.startsWith("POST ") || c.startsWith("PATCH ")), false);
+  }
+
+  // 4) Ambiguous 422 response during PR-resume PR creation preserves httpStatus, githubRequestId, classification, and sanitized validationSummary
+  const hErr = mount(setup({
+    existingBranchName: resumedBranch,
+    existingBranchSha: commitSha,
+    prCreateError: {
+      status: 422,
+      message: "Validation Failed",
+      requestId: "REQ-RESUME-422",
+      errors: [{ resource: "PullRequest", field: "head", code: "invalid", message: "raw-secret-never-logged" }]
+    }
+  }));
+  const errOrch = new ArtifactOnlyExecutionOrchestrator(
+    hErr.contexts, hErr.capabilities, new ArtifactOnlyGitHubWriter(hErr.capabilities),
+    new ArtifactOnlyGitHubDraftPrPublisher(hErr.capabilities), hErr.persistence
+  );
+  const errRes = await errOrch.execute(lease);
+  assert.equal(errRes.kind, "manual_review");
+  if (errRes.kind === "manual_review") assert.equal(errRes.code, "pull_request_validation_failed");
+  assert.equal(hErr.journal.at(-1)?.metadata.httpStatus, 422);
+  assert.equal(hErr.journal.at(-1)?.metadata.githubRequestId, "REQ-RESUME-422");
+  assert.equal(hErr.journal.at(-1)?.metadata.classification, "pull_request_validation_failed");
+  assert.equal(hErr.journal.at(-1)?.metadata.validationSummary, "PullRequest.head:invalid");
+  assert.equal(JSON.stringify(hErr.journal).includes("raw-secret-never-logged"), false);
 });

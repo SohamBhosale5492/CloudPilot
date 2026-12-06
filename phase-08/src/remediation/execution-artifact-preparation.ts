@@ -1,7 +1,7 @@
 import type { PrismaRemediationProposalRepository } from "../api/remediation-proposal-repo.js";
 import type { IdentityResolver } from "../identity/identity-resolver.js";
 import type { VerifiedExternalIdentity } from "../identity/external-identity.js";
-import type { TrustedRepositorySnapshot } from "./execution-artifact.js";
+import type { PullRequestDeliveryMode, TrustedRepositorySnapshot } from "./execution-artifact.js";
 
 export interface TrustedRepositorySnapshotRequest {
   identityUserId: string;
@@ -13,6 +13,12 @@ export interface TrustedRepositorySnapshotRequest {
   immutableRepositoryId: string;
   filePath: string;
   requireAbsentBranch?: string;
+  requireResumableBranch?: {
+    branchName: string;
+    commitSha: string;
+    expectedBaseCommitSha?: string;
+    expectedRenderedContentSha256?: string;
+  };
 }
 
 /**
@@ -32,6 +38,7 @@ export interface PrepareRemediationArtifactInput {
   tenantId: string;
   remediationId: string;
   identity: VerifiedExternalIdentity;
+  pullRequestMode?: PullRequestDeliveryMode;
 }
 
 export class RemediationExecutionArtifactPreparationService {
@@ -54,7 +61,8 @@ export class RemediationExecutionArtifactPreparationService {
     return this.proposals.prepareExecutionArtifact({
       tenantId: input.tenantId,
       remediationId: input.remediationId,
-      identityUserId: user.id
+      identityUserId: user.id,
+      pullRequestMode: input.pullRequestMode
     });
   }
 }

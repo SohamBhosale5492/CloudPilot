@@ -1,11 +1,17 @@
 import { createHash } from "node:crypto";
 import { Prisma } from "@prisma/client";
 
+export interface PullRequestResumeTarget {
+  branchName: string;
+  commitSha: string;
+}
+
 export interface ReplacementReview {
   proposalId: string;
   artifactHash: string;
   baseRef: string;
   baseCommitSha: string;
+  resumePullRequest?: PullRequestResumeTarget;
 }
 
 export function remediationBranchName(proposalId: string, artifactHash: string): string {
@@ -27,13 +33,28 @@ export async function lockRemediationIdentity(tx: Prisma.TransactionClient, orga
 function blockingPeerCondition(input: {
   organizationId: Prisma.Sql; repositoryId: Prisma.Sql; requirementId: Prisma.Sql; filePath: Prisma.Sql;
   attemptId: Prisma.Sql; reviewedPredecessorId: Prisma.Sql;
+  resumeBranchName?: Prisma.Sql; resumeCommitSha?: Prisma.Sql;
 }): Prisma.Sql {
+  const resumeBranch = input.resumeBranchName ?? Prisma.sql`NULL::text`;
+  const resumeCommit = input.resumeCommitSha ?? Prisma.sql`NULL::text`;
   return Prisma.sql`
     peer.organization_id = ${input.organizationId} AND peer.github_repository_id = ${input.repositoryId}
       AND peer.id IS DISTINCT FROM ${input.attemptId}
-      AND NOT (peer.id IS NOT DISTINCT FROM ${input.reviewedPredecessorId}
-        AND peer.status = 'failed' AND prior.status IS NOT DISTINCT FROM 'reconciliation_resolved'
-        AND prior.reconciliation_outcome IS NOT DISTINCT FROM 'failed')
+      AND NOT (
+        (peer.id IS NOT DISTINCT FROM ${input.reviewedPredecessorId}
+          AND peer.status = 'failed' AND prior.status IS NOT DISTINCT FROM 'reconciliation_resolved'
+          AND prior.reconciliation_outcome IS NOT DISTINCT FROM 'failed')
+        OR (${resumeBranch} IS NOT NULL AND ${resumeCommit} IS NOT NULL
+          AND ${input.reviewedPredecessorId} IS NOT NULL
+          AND peer.status = 'failed' AND peer.pr_number IS NULL AND peer.lease_token IS NULL
+          AND prior.status IS NOT DISTINCT FROM 'reconciliation_resolved'
+          AND prior.reconciliation_outcome IS NOT DISTINCT FROM 'failed'
+          AND prior.pull_request_number IS NULL
+          AND prior.lease_token_hash IS NULL AND prior.reconciliation_lease_hash IS NULL AND prior.recovery_lease_hash IS NULL
+          AND prior.branch_name = ${resumeBranch} AND prior.commit_sha = ${resumeCommit}
+          AND NOT EXISTS (SELECT 1 FROM remediation_execution_events pr_ev WHERE pr_ev.execution_id = prior.id
+            AND ((pr_ev.event_type = 'remote_result_verified' AND pr_ev.stage = 'pull_request') OR pr_ev.stage = 'pull_request_close')))
+      )
       AND peer.plan_snapshot #>> '{finding,requirementId}' = ${input.requirementId}
       AND peer.plan_snapshot #>> '{patch,filePath}' = ${input.filePath}
       AND (peer.approval_state = 'pending' OR peer.status IN ('running', 'open', 'merged')
@@ -49,6 +70,7 @@ function blockingPeerCondition(input: {
 export function blockingRemediationAttempt(input: {
   organizationId: Prisma.Sql; repositoryId: Prisma.Sql; requirementId: Prisma.Sql; filePath: Prisma.Sql;
   attemptId: Prisma.Sql; reviewedPredecessorId: Prisma.Sql;
+  resumeBranchName?: Prisma.Sql; resumeCommitSha?: Prisma.Sql;
 }): Prisma.Sql {
   return Prisma.sql`(${input.requirementId} IS NOT NULL AND ${input.filePath} IS NOT NULL AND EXISTS (
     SELECT 1 FROM remediations peer
@@ -61,6 +83,7 @@ export function blockingRemediationAttempt(input: {
 export function findBlockingRemediationAttempt(input: {
   organizationId: Prisma.Sql; repositoryId: Prisma.Sql; requirementId: Prisma.Sql; filePath: Prisma.Sql;
   attemptId: Prisma.Sql; reviewedPredecessorId: Prisma.Sql;
+  resumeBranchName?: Prisma.Sql; resumeCommitSha?: Prisma.Sql;
 }): Prisma.Sql {
   return Prisma.sql`
     SELECT peer.id, peer.status, peer.approval_state,

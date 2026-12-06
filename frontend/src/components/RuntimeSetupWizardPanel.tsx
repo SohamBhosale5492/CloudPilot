@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { useApi } from "../api/ApiProvider";
 import { getErrorMessage } from "../api/client";
 import type { ProjectTargetConfig } from "../types/api";
-import type { EnrichedDiscoveredService, GitHubOnboardingDiscoveryResult } from "../types/architecture";
+import type { GitHubOnboardingDiscoveryResult } from "../types/architecture";
 import type {
   ConnectionTestStatus,
   DeploymentEnvironment,
@@ -60,13 +60,14 @@ export function RuntimeSetupWizardPanel({ projectId, existingTargetConfig, exist
 
   const [prometheusUrl, setPrometheusUrl] = useState(targetCfg.prometheusBaseUrl ?? "");
   const [healthUrl, setHealthUrl] = useState(targetCfg.healthBaseUrl ?? "");
+  const [serviceHealthUrls, setServiceHealthUrls] = useState<Record<string, string>>(targetCfg.serviceHealthUrls ?? {});
   const [traceUrl, setTraceUrl] = useState(targetCfg.traceBackendUrl ?? "");
   const [logUrl, setLogUrl] = useState(targetCfg.logBackendUrl ?? "");
   const [logLabel, setLogLabel] = useState(targetCfg.logServiceLabel ?? "service");
   const [alertUrl, setAlertUrl] = useState(targetCfg.alertBackendUrl ?? "");
 
   const [connectorName, setConnectorName] = useState("local-runtime-connector");
-  const [approvedTargetsInput, setApprovedTargetsInput] = useState("http://127.0.0.1:8080, http://127.0.0.1:9090");
+  const [approvedTargetsInput, setApprovedTargetsInput] = useState("http://127.0.0.1:9090");
   const [issuedSecret, setIssuedSecret] = useState<{ kind: "enrollment" | "credential"; value: string; expiresAt?: string } | null>(null);
 
   const [artifacts, setArtifacts] = useState<MonitoringArtifactBundle | null>(null);
@@ -79,6 +80,7 @@ export function RuntimeSetupWizardPanel({ projectId, existingTargetConfig, exist
   useEffect(() => {
     setPrometheusUrl(targetCfg.prometheusBaseUrl ?? "");
     setHealthUrl(targetCfg.healthBaseUrl ?? "");
+    setServiceHealthUrls(targetCfg.serviceHealthUrls ?? {});
     setTraceUrl(targetCfg.traceBackendUrl ?? "");
     setLogUrl(targetCfg.logBackendUrl ?? "");
     setLogLabel(targetCfg.logServiceLabel ?? "service");
@@ -130,16 +132,28 @@ export function RuntimeSetupWizardPanel({ projectId, existingTargetConfig, exist
     if (typeof api.testProjectRuntimeConnections !== "function") return;
     setTesting(true); setError(null); setMessage(null);
     try {
+      const cleanedServiceHealth: Record<string, string> = {};
+      for (const [svcName, svcUrl] of Object.entries(serviceHealthUrls)) {
+        const trimmed = svcUrl.trim();
+        if (trimmed) cleanedServiceHealth[svcName] = trimmed;
+      }
       const nextTarget: ProjectTargetConfig = {
         ...targetCfg,
         ...(prometheusUrl.trim() ? { prometheusBaseUrl: prometheusUrl.trim() } : {}),
         ...(healthUrl.trim() ? { healthBaseUrl: healthUrl.trim() } : {}),
+        ...(Object.keys(cleanedServiceHealth).length > 0 ? { serviceHealthUrls: cleanedServiceHealth } : {}),
         ...(traceUrl.trim() ? { traceBackendUrl: traceUrl.trim() } : {}),
         ...(logUrl.trim() ? { logBackendUrl: logUrl.trim() } : {}),
         ...(logLabel.trim() ? { logServiceLabel: logLabel.trim() } : {}),
         ...(alertUrl.trim() ? { alertBackendUrl: alertUrl.trim() } : {})
       };
-      if (canUpdate && (nextTarget.prometheusBaseUrl || nextTarget.healthBaseUrl || nextTarget.traceBackendUrl || nextTarget.logBackendUrl || nextTarget.alertBackendUrl)) {
+      if (Object.keys(cleanedServiceHealth).length === 0) {
+        delete nextTarget.serviceHealthUrls;
+      }
+      if (canUpdate && (
+        nextTarget.prometheusBaseUrl || nextTarget.healthBaseUrl || nextTarget.serviceHealthUrls ||
+        nextTarget.traceBackendUrl || nextTarget.logBackendUrl || nextTarget.alertBackendUrl
+      )) {
         await api.saveProjectTargetConfig(projectId, nextTarget);
         onSaved();
       }
@@ -216,7 +230,17 @@ export function RuntimeSetupWizardPanel({ projectId, existingTargetConfig, exist
     }
   }
 
-  const appServices: EnrichedDiscoveredService[] = (discovery?.services ?? []).filter((s) => s.role === "application");
+  const appServices = (discovery?.services ?? []).filter((s) => s.role === "application");
+  const discoveredServicePorts = appServices
+    .map((svc) => {
+      const hostPort = svc.portBindings?.find((b) => typeof b.publishedPort === "number")?.publishedPort;
+      return hostPort ? { name: svc.name, port: hostPort, url: `http://127.0.0.1:${hostPort}` } : null;
+    })
+    .filter((entry): entry is { name: string; port: number; url: string } => entry !== null);
+  const singleDiscoveredHealthPlaceholder =
+    discoveredServicePorts.length === 1 && discoveredServicePorts[0]
+      ? discoveredServicePorts[0].url
+      : "e.g. http://127.0.0.1:<port>";
   const hasExpectedModel = Boolean(
     existingExpectedModel &&
     typeof existingExpectedModel === "object" &&
@@ -323,7 +347,7 @@ export function RuntimeSetupWizardPanel({ projectId, existingTargetConfig, exist
           <div className="detail-grid mb-2">
             <div>
               <label className="form-label small" htmlFor="wizard-health-url">Health base URL</label>
-              <input id="wizard-health-url" className="form-control form-control-sm" value={healthUrl} onChange={(e) => setHealthUrl(e.target.value)} placeholder="http://127.0.0.1:8080" />
+              <input id="wizard-health-url" className="form-control form-control-sm" value={healthUrl} onChange={(e) => setHealthUrl(e.target.value)} placeholder={singleDiscoveredHealthPlaceholder} />
             </div>
             <div>
               <label className="form-label small" htmlFor="wizard-prom-url">Prometheus base URL</label>
@@ -346,6 +370,58 @@ export function RuntimeSetupWizardPanel({ projectId, existingTargetConfig, exist
               <input id="wizard-alert-url" className="form-control form-control-sm" value={alertUrl} onChange={(e) => setAlertUrl(e.target.value)} placeholder="Defaults to Prometheus URL" />
             </div>
           </div>
+          {environment === "local_computer" && discoveredServicePorts.length > 0 && (
+            <div className="mb-2">
+              <div className="small text-muted mb-1">
+                {discoveredServicePorts.length === 1
+                  ? "Discovered local application port (click to populate if Health base URL is blank):"
+                  : "Multiple application ports discovered. Health base URL applies as a shared fallback; configure per-service health URLs below when services listen on separate ports."}
+              </div>
+              <div className="d-flex flex-wrap gap-1 mb-2">
+                {discoveredServicePorts.map((entry) => (
+                  <button
+                    key={entry.name}
+                    type="button"
+                    className="btn btn-sm btn-outline-secondary"
+                    disabled={!canUpdate}
+                    onClick={() => {
+                      if (discoveredServicePorts.length === 1) {
+                        setHealthUrl((prev) => prev.trim() ? prev : entry.url);
+                      } else {
+                        setServiceHealthUrls((prev) => (prev[entry.name]?.trim() ? prev : { ...prev, [entry.name]: entry.url }));
+                      }
+                    }}
+                  >
+                    Use {entry.name} ({entry.url})
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+          {appServices.length > 1 && (
+            <details className="mb-2" open={Object.keys(serviceHealthUrls).length > 0}>
+              <summary className="small fw-semibold">Per-service health URLs (optional — overrides shared Health base URL)</summary>
+              <div className="detail-grid mt-2">
+                {appServices.map((svc) => {
+                  const portMatch = discoveredServicePorts.find((p) => p.name === svc.name);
+                  const placeholder = environment === "local_computer" && portMatch ? portMatch.url : "Inherits Health base URL";
+                  return (
+                    <div key={svc.id}>
+                      <label className="form-label small" htmlFor={`wizard-health-${svc.name}`}>{svc.name} health URL</label>
+                      <input
+                        id={`wizard-health-${svc.name}`}
+                        className="form-control form-control-sm"
+                        value={serviceHealthUrls[svc.name] ?? ""}
+                        placeholder={placeholder}
+                        disabled={!canUpdate}
+                        onChange={(e) => setServiceHealthUrls((prev) => ({ ...prev, [svc.name]: e.target.value }))}
+                      />
+                    </div>
+                  );
+                })}
+              </div>
+            </details>
+          )}
           {canUpdate && (
             <button type="button" className="btn btn-sm btn-primary" disabled={testing} onClick={() => void saveTargetsAndTest()}>
               {testing ? "Testing connections…" : "Save targets & test connections"}
@@ -353,6 +429,9 @@ export function RuntimeSetupWizardPanel({ projectId, existingTargetConfig, exist
           )}
           {Object.keys(connectionTests).length > 0 && (
             <div className="mt-3 d-flex flex-column gap-1">
+              <p className="small text-muted mb-1">
+                Endpoint connectivity confirms CloudPilot can reach each configured target. Run a live scan to verify per-service metrics, logs, traces, health, and alerts.
+              </p>
               {Object.values(connectionTests).map((item) => {
                 const badge = connectionStatusBadge(item.status);
                 return (
@@ -460,49 +539,6 @@ export function RuntimeSetupWizardPanel({ projectId, existingTargetConfig, exist
         </div>
       )}
 
-      <div>
-        <h3 className="h6">Five-signal runtime readiness overview</h3>
-        {appServices.length === 0 ? (
-          <p className="small text-muted mb-0">
-            Analyze a connected repository with application services to inspect per-service five-signal readiness.
-          </p>
-        ) : (
-          <div className="table-responsive">
-            <table className="table table-sm table-bordered bg-white small mb-0">
-              <thead>
-                <tr>
-                  <th>Service</th>
-                  <th>Health</th>
-                  <th>Metrics</th>
-                  <th>Logs</th>
-                  <th>Traces</th>
-                  <th>Alerts</th>
-                </tr>
-              </thead>
-              <tbody>
-                {appServices.map((svc) => (
-                  <tr key={svc.id}>
-                    <td><strong>{svc.name}</strong></td>
-                    {(["health", "metrics", "logs", "traces", "alerts"] as const).map((sig) => {
-                      const testKey = sig === "metrics" ? "prometheus" : sig === "logs" ? "loki" : sig === "traces" ? "jaeger" : sig === "alerts" ? "alert" : "health";
-                      const testRes = connectionTests[testKey];
-                      const srcStatus = svc.observabilityAssessment[sig].status;
-                      return (
-                        <td key={sig}>
-                          <div>Source: <code>{srcStatus}</code></div>
-                          <div className="text-muted">
-                            Runtime: {testRes ? connectionStatusBadge(testRes.status).label : "Not tested"}
-                          </div>
-                        </td>
-                      );
-                    })}
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </div>
     </section>
   );
 }

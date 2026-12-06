@@ -77,6 +77,16 @@ export function ProjectDetailPage() {
   const isArchived = Boolean(project?.archivedAt);
   const canMutateProject = canUpdate && !isArchived;
   const hasRequirements = hasConfiguredRequirements(project?.expectedModel);
+  const incompleteMetricIds = (() => {
+    const exp = project?.expectedModel as { requirements?: Array<{ id?: string; signal?: string }> } | null | undefined;
+    const tgt = project?.targetConfig as { metricConfigs?: Record<string, unknown>; sourceAnalysis?: { metricConfigs?: Record<string, unknown> } } | null | undefined;
+    if (!exp || !Array.isArray(exp.requirements)) return [];
+    const cfgs = tgt?.metricConfigs ?? {};
+    const srcCfgs = tgt?.sourceAnalysis?.metricConfigs ?? {};
+    return exp.requirements
+      .filter((r) => r.signal === "metric" && typeof r.id === "string" && !cfgs[r.id] && !srcCfgs[r.id])
+      .map((r) => r.id as string);
+  })();
   const canStartScan = hasPermission(roles, "scan:create", capabilities) && !isArchived && hasRequirements;
 
   function openEditForm() {
@@ -175,6 +185,10 @@ export function ProjectDetailPage() {
       setScanError("Configure at least one observability requirement in Expected Observability Model before starting a scan.");
       return;
     }
+    if (incompleteMetricIds.length > 0) {
+      setScanError(`Cannot start scan: metric requirement(s) [${incompleteMetricIds.join(", ")}] are missing evaluation configuration. Reconcile them in Architecture discovery or edit them in Saved observability requirements.`);
+      return;
+    }
     setStartingScan(true);
     setScanError(null);
     setScanNotice(null);
@@ -262,6 +276,13 @@ export function ProjectDetailPage() {
         <strong>Observability setup required before scanning.</strong> This project does not have any expected observability requirements configured yet. Use GitHub onboarding discovery, local manifest/source analysis, or the Requirement Editor below before starting a scan.
       </div>
     )}
+    {!isArchived && incompleteMetricIds.length > 0 && (
+      <div className="alert alert-warning" role="status">
+        <strong>Metric evaluation configuration required before scanning.</strong>{" "}
+        {incompleteMetricIds.length} saved metric requirement(s) (<code>{incompleteMetricIds.join(", ")}</code>) are missing their service/route evaluation config.
+        Confirm them in <strong>Architecture &amp; observability discovery</strong> above (pre-selected for reconciliation) or click <strong>Edit</strong> in <strong>Saved observability requirements</strong>.
+      </div>
+    )}
     {lifecycleError && <div className="alert alert-danger" role="alert">{lifecycleError}</div>}
     {lifecycleNotice && <div className="alert alert-success" role="status">{lifecycleNotice}</div>}
     {scanError && <div className="alert alert-danger" role="alert">{scanError}</div>}
@@ -319,22 +340,21 @@ export function ProjectDetailPage() {
     <OrganizationGitHubBindingPanel projectId={projectId} readOnly={isArchived} onBindingChanged={() => setBindingRevision((rev) => rev + 1)} />
     <ArchitectureDiscoveryPanel key={bindingRevision} projectId={projectId} existingExpectedModel={project.expectedModel} existingTargetConfig={project.targetConfig}
       canUpdate={canMutateProject} onSaved={() => { void refreshProject(); }} />
+    <RequirementEditor projectId={projectId} model={project.expectedModel} targetConfig={project.targetConfig}
+      canUpdate={canMutateProject} onSaved={() => { void refreshProject(); }} />
     <RuntimeSetupWizardPanel key={`runtime-${bindingRevision}`} projectId={projectId} existingTargetConfig={project.targetConfig} existingExpectedModel={project.expectedModel}
       canUpdate={canMutateProject} onSaved={() => { void refreshProject(); }} onStartScan={() => { void startScan(); }} />
     <details className="surface-panel mb-3">
-      <summary className="fw-semibold">Legacy repository URL &amp; manual telemetry settings</summary>
-      <p className="small text-muted mt-2 mb-3">
-        Use the primary Organization GitHub binding above for verified private/public repository access. The legacy repository URL field below is optional and does not verify installation access.
-      </p>
-      <GitHubRepositoryPanel projectId={projectId} currentUrl={project.repositoryUrl} canUpdate={canMutateProject}
-        onSaved={() => { void refreshProject(); }} />
+      <summary className="fw-semibold">Advanced &amp; legacy settings (manual source upload, raw telemetry JSON, legacy repo URL)</summary>
+      <div className="mt-3 d-flex flex-column gap-3">
+        <GitHubRepositoryPanel projectId={projectId} currentUrl={project.repositoryUrl} canUpdate={canMutateProject}
+          onSaved={() => { void refreshProject(); }} />
+        <SourceObservabilityPanel projectId={projectId} existingExpectedModel={project.expectedModel} canUpdate={canMutateProject}
+          onSaved={() => { void refreshProject(); }} />
+        <TelemetryTargetConfigPanel projectId={projectId} current={project.targetConfig} expectedModel={project.expectedModel}
+          canUpdate={canMutateProject} onSaved={() => { void refreshProject(); }} />
+      </div>
     </details>
-    <RequirementEditor projectId={projectId} model={project.expectedModel} targetConfig={project.targetConfig}
-      canUpdate={canMutateProject} onSaved={() => { void refreshProject(); }} />
-    <SourceObservabilityPanel projectId={projectId} existingExpectedModel={project.expectedModel} canUpdate={canMutateProject}
-      onSaved={() => { void refreshProject(); }} />
-    <TelemetryTargetConfigPanel projectId={projectId} current={project.targetConfig} expectedModel={project.expectedModel}
-      canUpdate={canMutateProject} onSaved={() => { void refreshProject(); }} />
 
     <section className="surface-panel">
       <div className="section-heading d-flex flex-wrap justify-content-between align-items-center gap-2">

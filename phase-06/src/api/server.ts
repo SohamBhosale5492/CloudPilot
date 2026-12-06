@@ -710,6 +710,38 @@ export class CloudPilotApiServer {
         return;
       }
 
+      const targetCfg = (project.targetConfig ?? {}) as Record<string, unknown>;
+      const explicitMetricConfigs = (targetCfg.metricConfigs && typeof targetCfg.metricConfigs === "object" && !Array.isArray(targetCfg.metricConfigs))
+        ? targetCfg.metricConfigs as Record<string, Record<string, unknown>>
+        : {};
+      const sourceAnalysisCfg = (targetCfg.sourceAnalysis && typeof targetCfg.sourceAnalysis === "object" && !Array.isArray(targetCfg.sourceAnalysis))
+        ? targetCfg.sourceAnalysis as Record<string, unknown>
+        : undefined;
+      const sourceMetricConfigs = (sourceAnalysisCfg?.metricConfigs && typeof sourceAnalysisCfg.metricConfigs === "object" && !Array.isArray(sourceAnalysisCfg.metricConfigs))
+        ? sourceAnalysisCfg.metricConfigs as Record<string, Record<string, unknown>>
+        : {};
+      const missingMetricIds: string[] = [];
+      for (const reqItem of candidateModel.requirements) {
+        if (!reqItem || typeof reqItem !== "object") continue;
+        const r = reqItem as Record<string, unknown>;
+        if (r.signal !== "metric" || typeof r.id !== "string") continue;
+        const cfg = explicitMetricConfigs[r.id] ?? sourceMetricConfigs[r.id];
+        const validCfg = Boolean(
+          cfg &&
+          typeof cfg.serviceName === "string" && cfg.serviceName.trim() &&
+          typeof cfg.route === "string" && cfg.route.startsWith("/") &&
+          typeof cfg.minimumCount === "number" && Number.isFinite(cfg.minimumCount) &&
+          typeof cfg.maxEvidenceAgeMs === "number" && Number.isFinite(cfg.maxEvidenceAgeMs) && cfg.maxEvidenceAgeMs > 0
+        );
+        if (!validCfg) missingMetricIds.push(r.id);
+      }
+      if (typeof targetCfg.prometheusBaseUrl === "string" && targetCfg.prometheusBaseUrl.trim() && missingMetricIds.length > 0) {
+        this.sendJson(res, 400, {
+          error: `Scan cannot start because metric requirement(s) [${missingMetricIds.join(", ")}] are missing metric evaluation configuration (serviceName, route, minimumCount, maxEvidenceAgeMs). Reconcile or edit these metric requirements before scanning.`
+        });
+        return;
+      }
+
       // Check active scan conflict
       const active = await this.scanRepo.findActiveScanForProject(tenantId, projectId);
       if (active) {

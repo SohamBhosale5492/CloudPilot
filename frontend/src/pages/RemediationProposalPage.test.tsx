@@ -117,11 +117,27 @@ describe("RemediationProposalPage", () => {
       <Route path="/proposals/:proposalId" element={<RemediationProposalPage />} />
     </Routes></MemoryRouter>);
     fireEvent.click(await screen.findByRole("button", { name: "Prepare verified artifact" }));
+    expect(api.prepareRemediationArtifact).toHaveBeenCalledWith("proposal-1", "regular");
     await screen.findByText(/Artifact prepared:/);
     expect(await screen.findByText(/baseRef|Approved base/)).toBeInTheDocument();
+    expect(screen.getByText("Regular pull request (ready for review)")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Approve proposal" }));
     await waitFor(() => expect(api.decideRemediationProposal).toHaveBeenCalledWith("proposal-1", "approve"));
-    expect((await screen.findAllByText(/enabled remediation worker may create a draft pull request automatically/)).length).toBeGreaterThan(0);
+    expect((await screen.findAllByText(/enabled remediation worker may create a pull request automatically/)).length).toBeGreaterThan(0);
+  });
+
+  it("allows opting into draft PR delivery mode during artifact preparation", async () => {
+    api.getRemediationProposal.mockResolvedValueOnce(pending(false)).mockResolvedValueOnce({
+      ...pending(true),
+      executionArtifact: { artifactHash: "b".repeat(64), filePath: "config/observability/metrics.yaml", baseRef: "main", baseCommitSha: "c".repeat(40), pullRequestMode: "draft" }
+    });
+    render(<MemoryRouter initialEntries={["/proposals/proposal-1"]}><Routes>
+      <Route path="/proposals/:proposalId" element={<RemediationProposalPage />} />
+    </Routes></MemoryRouter>);
+    fireEvent.change(await screen.findByLabelText("PR delivery mode"), { target: { value: "draft" } });
+    fireEvent.click(screen.getByRole("button", { name: "Prepare verified artifact" }));
+    await waitFor(() => expect(api.prepareRemediationArtifact).toHaveBeenCalledWith("proposal-1", "draft"));
+    expect(await screen.findByText("Draft pull request")).toBeInTheDocument();
   });
 
   it("cancels an eligible unclaimed proposal after confirmation and archives/restores terminal remediations", async () => {
@@ -149,5 +165,45 @@ describe("RemediationProposalPage", () => {
 
     fireEvent.click(await screen.findByRole("button", { name: "Restore remediation" }));
     await waitFor(() => expect(api.restoreRemediationProposal).toHaveBeenCalledWith("proposal-1"));
+  });
+
+  it("guides customer through PR-resume recovery from failed pull_request execution to recovery artifact preparation", async () => {
+    api.createReplacementRemediation.mockResolvedValue({ proposal: { id: "recovery-1" }, replayed: false });
+    api.getRemediationProposal
+      .mockResolvedValueOnce({
+        ...pending(true),
+        approvalState: "approved",
+        status: "failed",
+        execution: {
+          id: "exec-1",
+          status: "reconciliation_resolved",
+          reconciliationOutcome: "failed",
+          stage: "pull_request",
+          attemptNumber: 1,
+          commitSha: "81cc55b66ea4ed56275d4a9c9b4ee11318dbf1d7",
+          branchName: "cloudpilot/remediation/f6f26697f0d73b7b7c9659a3d4419eeca6fff807",
+          pullRequestNumber: null,
+          pullRequestUrl: null,
+          failureCode: "ambiguous_remote_operation",
+          updatedAt: "2026-12-07T00:00:00Z"
+        }
+      })
+      .mockResolvedValueOnce({
+        ...pending(false),
+        id: "recovery-1",
+        plan: { replacement: { proposalId: "proposal-1", resumePullRequest: { branchName: "cloudpilot/remediation/f6f26697f0d73b7b7c9659a3d4419eeca6fff807", commitSha: "81cc55b66ea4ed56275d4a9c9b4ee11318dbf1d7" } } }
+      });
+
+    render(<MemoryRouter initialEntries={["/proposals/proposal-1"]}><Routes>
+      <Route path="/proposals/:proposalId" element={<RemediationProposalPage />} />
+      <Route path="/proposals/recovery-1" element={<RemediationProposalPage />} />
+    </Routes></MemoryRouter>);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Resume pull request delivery" }));
+    await waitFor(() => expect(api.createReplacementRemediation).toHaveBeenCalledWith("proposal-1"));
+    expect(await screen.findByText(/Pull request recovery:/)).toBeInTheDocument();
+    expect(screen.getByText(/reuses the existing verified correction without creating a new commit/i)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Prepare verified recovery artifact" })).toBeInTheDocument();
+    expect(screen.getByLabelText("PR delivery mode")).toHaveValue("regular");
   });
 });

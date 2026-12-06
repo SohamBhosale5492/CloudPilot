@@ -21,6 +21,12 @@ export interface TrustedRepositorySnapshot {
   filePath: string;
   file: RepositoryFileSnapshot;
 }
+export type PullRequestDeliveryMode = "regular" | "draft";
+export interface PullRequestResumeTarget {
+  branchName: string;
+  commitSha: string;
+}
+
 export interface RemediationExecutionArtifact {
   schemaVersion: typeof EXECUTION_ARTIFACT_SCHEMA_VERSION;
   proposalId: string;
@@ -46,6 +52,15 @@ export interface RemediationExecutionArtifact {
   renderedContentSha256: string;
   canonicalPatchHash: string;
   createdAt: string;
+  pullRequestMode?: PullRequestDeliveryMode;
+  resumePullRequest?: PullRequestResumeTarget;
+}
+
+export function resolveArtifactPullRequestMode(
+  artifact: Pick<RemediationExecutionArtifact, "pullRequestMode"> | null | undefined
+): PullRequestDeliveryMode {
+  // Legacy v2 artifacts created before pullRequestMode was persisted authorized draft PR delivery.
+  return artifact?.pullRequestMode === "regular" ? "regular" : "draft";
 }
 export interface SealedExecutionArtifact {
   artifact: RemediationExecutionArtifact;
@@ -102,7 +117,20 @@ function exactArtifact(value: unknown): value is RemediationExecutionArtifact {
     "githubRepositoryId", "installationRecordId", "baseRef", "baseCommitSha", "planHash", "plannerVersion",
     "filePath", "operation", "originalBlobSha", "originalContentSha256", "originalContentBase64", "originalMode", "originalFileType", "renderedMode",
     "renderedContent", "renderedContentSha256", "canonicalPatchHash", "createdAt"];
-  if (Object.keys(a).length !== fields.length || fields.some((field) => !Object.hasOwn(a, field))) return false;
+  const allowedOptional = new Set(["pullRequestMode", "resumePullRequest"]);
+  const keys = Object.keys(a);
+  if (fields.some((field) => !Object.hasOwn(a, field))) return false;
+  if (keys.some((key) => !fields.includes(key) && !allowedOptional.has(key))) return false;
+  if (Object.hasOwn(a, "pullRequestMode") && a.pullRequestMode !== "regular" && a.pullRequestMode !== "draft") return false;
+  if (Object.hasOwn(a, "resumePullRequest")) {
+    const resume = a.resumePullRequest;
+    if (!resume || typeof resume !== "object" || Array.isArray(resume)) return false;
+    const r = resume as Record<string, unknown>;
+    const rKeys = Object.keys(r);
+    if (rKeys.length !== 2 || !Object.hasOwn(r, "branchName") || !Object.hasOwn(r, "commitSha")) return false;
+    if (typeof r.branchName !== "string" || !/^cloudpilot\/remediation\/[0-9a-f]{40}$/.test(r.branchName)) return false;
+    if (typeof r.commitSha !== "string" || !/^[0-9a-f]{40}$/.test(r.commitSha)) return false;
+  }
   if (a.schemaVersion !== EXECUTION_ARTIFACT_SCHEMA_VERSION || a.plannerVersion !== REMEDIATION_PLANNER_VERSION) return false;
   for (const field of ["proposalId", "tenantId", "organizationId", "projectId", "repositoryBindingId", "installationRecordId", "baseRef", "createdAt"])
     if (typeof a[field] !== "string" || !(a[field] as string).length) return false;
@@ -153,7 +181,7 @@ export function verifyExecutionArtifact(value: unknown, expectedHash: unknown, s
   } catch { return false; }
 }
 export function renderExecutionArtifact(input: {
-  scope: ArtifactScope; finding: FindingSummary; snapshot: TrustedRepositorySnapshot; createdAt?: Date;
+  scope: ArtifactScope; finding: FindingSummary; snapshot: TrustedRepositorySnapshot; createdAt?: Date; pullRequestMode?: PullRequestDeliveryMode; resumePullRequest?: PullRequestResumeTarget;
 }): SealedExecutionArtifact {
   const { scope, snapshot } = input;
   const patch = planRemediation(input.finding);
@@ -206,7 +234,9 @@ export function renderExecutionArtifact(input: {
     originalBlobSha: snapshot.file.blobSha, originalContentSha256, originalContentBase64,
     originalMode: snapshot.file.mode, originalFileType,
     renderedMode: "100644", renderedContent, renderedContentSha256: sha256(renderedContent),
-    canonicalPatchHash, createdAt: (input.createdAt ?? new Date()).toISOString()
+    canonicalPatchHash, createdAt: (input.createdAt ?? new Date()).toISOString(),
+    pullRequestMode: input.pullRequestMode ?? "regular",
+    ...(input.resumePullRequest ? { resumePullRequest: { branchName: input.resumePullRequest.branchName, commitSha: input.resumePullRequest.commitSha } } : {})
   };
   return sealExecutionArtifact(artifact);
 }
@@ -348,6 +378,8 @@ export function executionArtifactMetadata(artifact: RemediationExecutionArtifact
     originalBlobSha: artifact.originalBlobSha, originalContentSha256: artifact.originalContentSha256,
     originalMode: artifact.originalMode, originalFileType: artifact.originalFileType,
     renderedContentSha256: artifact.renderedContentSha256, canonicalPatchHash: artifact.canonicalPatchHash,
+    pullRequestMode: resolveArtifactPullRequestMode(artifact),
+    ...(artifact.resumePullRequest ? { resumePullRequest: artifact.resumePullRequest } : {}),
     createdAt: artifact.createdAt,
     diffPreview: buildArtifactDiffPreview(artifact)
   };
