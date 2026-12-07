@@ -153,7 +153,46 @@ describe("RuntimeSetupWizardPanel", () => {
     fireEvent.click(screen.getByRole("button", { name: "Save targets & test connections" }));
 
     await waitFor(() => expect(api.saveProjectTargetConfig).toHaveBeenCalledWith("p1", expect.objectContaining({
-      serviceHealthUrls: { "order-service": "http://127.0.0.1:4002" }
+      serviceHealthUrls: expect.objectContaining({ "order-service": "http://127.0.0.1:4002" })
     })));
+  });
+
+  it("auto-populates normalized 127.0.0.1 targets from discovery, matches health service, and preserves saved values", async () => {
+    api.getLatestProjectDiscovery.mockResolvedValue({
+      discoveredAt: "2026-12-07T18:00:00Z",
+      freshness: { state: "up_to_date", reason: "ok" },
+      snapshot: {
+        services: [
+          { id: "compose:api-gateway", name: "api-gateway", role: "application", portBindings: [{ targetPort: 4000, publishedPort: 4013 }], observabilityAssessment: {} },
+          { id: "compose:order-service", name: "order-service", role: "application", portBindings: [{ targetPort: 4002, publishedPort: 4012 }], observabilityAssessment: {} }
+        ],
+        suggestedTargetConfig: {
+          prometheusBaseUrl: "http://localhost:9091",
+          logBackendUrl: "http://localhost:3111",
+          traceBackendUrl: "http://localhost:16691",
+          healthBaseUrl: "http://localhost:4013",
+          logServiceLabel: "service",
+          metricConfigs: {}
+        }
+      }
+    });
+
+    render(
+      <RuntimeSetupWizardPanel
+        projectId="p1"
+        existingTargetConfig={{ prometheusBaseUrl: "http://127.0.0.1:9999" }}
+        existingExpectedModel={{ requirements: [{ id: "order-ready", signal: "health", serviceName: "order-service", endpoint: "/ready" }] }}
+        canUpdate
+        onSaved={() => undefined}
+      />
+    );
+
+    await waitFor(() => expect(screen.getByLabelText(/Health base URL/)).toHaveValue("http://127.0.0.1:4012"));
+    expect(screen.getByLabelText(/Prometheus base URL/)).toHaveValue("http://127.0.0.1:9999");
+    expect(screen.getByLabelText(/Loki base URL/)).toHaveValue("http://127.0.0.1:3111");
+    expect(screen.getByLabelText(/Jaeger base URL/)).toHaveValue("http://127.0.0.1:16691");
+    expect(screen.getByLabelText(/Alert rules base URL/)).toHaveValue("http://127.0.0.1:9091");
+    expect(screen.getByText(/Prometheus base URL/).textContent).toContain("(Saved)");
+    expect(screen.getByText(/Loki base URL/).textContent).toContain("(Discovered — unsaved)");
   });
 });

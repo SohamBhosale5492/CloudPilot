@@ -46,3 +46,18 @@ Disable-ScheduledTask -TaskName 'CloudPilot-Remediation-Worker'
 ```
 
 Wait until `supervisor_running=False` before considering the worker stopped. `Stop-CloudPilotPractice.ps1` stops only the managed API and frontend; it does **not** stop or disable the separate worker. Neither practice script stops the `cloudpilotfivegap` containers or deletes their volumes.
+
+## End-to-End Automation Features
+
+### Automatic Runtime Target Population
+- Repository discovery extracts published host ports from Compose/Kubernetes manifests and synthesizes `http://127.0.0.1:<port>` targets (compatible with `CLOUDPILOT_TELEMETRY_ALLOWED_LOCAL_TARGETS`) for Prometheus, Alert rules, Loki, Jaeger, and per-service health endpoints.
+- When a health requirement (such as `order-service` `/ready`) is selected, CloudPilot selects that service's discovered port for `Health base URL` while preserving any manually saved customer values.
+- The runtime setup wizard distinguishes `(Saved & validated)`, `(Saved)`, and `(Discovered — unsaved)` endpoints before testing connections.
+
+### Automatic Proposal PR Status Polling
+- After approving a remediation proposal, the proposal detail page automatically polls proposal status every 3 seconds while the approved job is `pending` or processing, displaying a `Creating pull request...` status banner.
+- Lifecycle status, PR delivery status, execution stage, and the GitHub PR link update in place without a full page reload, and polling stops automatically on PR creation, terminal failure, or navigation away.
+
+### Experimental Automatic Deployment & Periodic Demo Traffic
+- For the isolated `deployment` profile (`deployment-agent/`), the customer deployment agent polls `main` for verified merged PRs that passed GitHub Actions CI, authenticates `git fetch` non-interactively using its DPAPI-stored credential (`credential.helper=` + Basic auth), validates `alert-rules.yaml` and Compose config, reuses existing Docker images (`--no-build`) for configuration-only PRs, and rolls back automatically if readiness verification fails.
+- When `demoTrafficEnabled` is enabled for the demonstration profile (`demoTrafficIntervalMs: 60000`, `demoTrafficOrdersPerCycle: 2`), the agent runs bounded, non-overlapping demo traffic at startup, after each deployment, and every 60 seconds while idle so Prometheus `[300s]` windows remain populated.

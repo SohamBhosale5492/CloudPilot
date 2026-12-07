@@ -132,6 +132,7 @@ export interface RepositoryOnboardingPlan {
   suggestedTargetConfig: {
     prometheusBaseUrl?: string;
     healthBaseUrl?: string;
+    serviceHealthUrls?: Record<string, string>;
     traceBackendUrl?: string;
     logBackendUrl?: string;
     logServiceLabel?: string;
@@ -669,13 +670,24 @@ export async function synthesizeRepositoryOnboarding(files: readonly SourceSnaps
         : `Application service "${svc.name}"${svc.ports.length ? ` (ports: ${svc.ports.join(", ")})` : ""}${svc.dependencies.length ? ` depends on ${svc.dependencies.join(", ")}` : ""}`,
       evidence: [{ path: svc.source.file, line: 1, claim: `Declared in ${svc.source.format} manifest` }]
     });
-    if (lower.includes("prometheus") && port) suggestedTargetConfig.prometheusBaseUrl = `http://localhost:${port}`;
-    else if (lower.includes("jaeger") && port) {
+    if (lower.includes("prometheus") && port) {
+      suggestedTargetConfig.prometheusBaseUrl = `http://127.0.0.1:${port}`;
+      if (!suggestedTargetConfig.alertBackendUrl) suggestedTargetConfig.alertBackendUrl = `http://127.0.0.1:${port}`;
+    } else if (lower.includes("alertmanager") && port) {
+      suggestedTargetConfig.alertBackendUrl = `http://127.0.0.1:${port}`;
+    } else if (lower.includes("jaeger") && port) {
       const uiPort = svc.ports.map((p) => hostPortFromMapping([p])).find((p) => p === "16686") ?? port;
-      suggestedTargetConfig.traceBackendUrl = `http://localhost:${uiPort}`;
-    } else if (lower.includes("loki") && port) suggestedTargetConfig.logBackendUrl = `http://localhost:${port}`;
-    else if (!isInfraService(svc) && lower.includes("gateway") && port) {
-      suggestedTargetConfig.healthBaseUrl = `http://localhost:${port}`;
+      suggestedTargetConfig.traceBackendUrl = `http://127.0.0.1:${uiPort}`;
+    } else if (lower.includes("loki") && port) {
+      suggestedTargetConfig.logBackendUrl = `http://127.0.0.1:${port}`;
+    } else if (!isInfraService(svc) && port) {
+      suggestedTargetConfig.serviceHealthUrls = {
+        ...(suggestedTargetConfig.serviceHealthUrls ?? {}),
+        [svc.name]: `http://127.0.0.1:${port}`
+      };
+      if (lower.includes("gateway")) {
+        suggestedTargetConfig.healthBaseUrl = `http://127.0.0.1:${port}`;
+      }
     }
   }
 
@@ -721,7 +733,7 @@ export async function synthesizeRepositoryOnboarding(files: readonly SourceSnaps
 
   if (!suggestedTargetConfig.healthBaseUrl && serviceGroups.length === 1) {
     const port = hostPortFromMapping(serviceGroups[0].ports);
-    if (port) suggestedTargetConfig.healthBaseUrl = `http://localhost:${port}`;
+    if (port) suggestedTargetConfig.healthBaseUrl = `http://127.0.0.1:${port}`;
   }
 
   const lokiLabel = detectLokiServiceLabel(normalizedFiles);
@@ -1249,6 +1261,15 @@ export async function synthesizeRepositoryOnboarding(files: readonly SourceSnaps
       suggestedValue: alertReq.condition,
       requiredBeforeScan: false
     });
+  }
+
+  const selectedHealthRec =
+    recommendations.find((rec) => rec.selectedByDefault && rec.requirement.signal === "health" && rec.requirement.endpoint === "/ready") ??
+    recommendations.find((rec) => rec.selectedByDefault && rec.requirement.signal === "health") ??
+    recommendations.find((rec) => rec.requirement.signal === "health" && rec.requirement.endpoint === "/ready") ??
+    recommendations.find((rec) => rec.requirement.signal === "health");
+  if (selectedHealthRec && suggestedTargetConfig.serviceHealthUrls?.[selectedHealthRec.serviceName]) {
+    suggestedTargetConfig.healthBaseUrl = suggestedTargetConfig.serviceHealthUrls[selectedHealthRec.serviceName];
   }
 
   if (!suggestedTargetConfig.prometheusBaseUrl || !suggestedTargetConfig.healthBaseUrl || !suggestedTargetConfig.traceBackendUrl || !suggestedTargetConfig.logBackendUrl) {

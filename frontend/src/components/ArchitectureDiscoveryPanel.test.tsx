@@ -164,7 +164,7 @@ describe("ArchitectureDiscoveryPanel", () => {
       requirements: [{ id: "api-orders-metric", signal: "metric", metricName: "store_orders_placed_total", dimensions: ["service"] }]
     }));
     expect(api.saveProjectTargetConfig).toHaveBeenCalledWith("p1", expect.objectContaining({
-      prometheusBaseUrl: "http://localhost:9090",
+      prometheusBaseUrl: "http://127.0.0.1:9090",
       logServiceLabel: "service"
     }));
     expect(onSaved).toHaveBeenCalledTimes(1);

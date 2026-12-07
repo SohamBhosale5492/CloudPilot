@@ -15,7 +15,7 @@ import type {
   GitHubOnboardingDiscoveryResult,
   OnboardingRecommendation
 } from "../types/architecture";
-import { formatDate, formatJson } from "../utils/format";
+import { formatDate, formatJson, normalizeDiscoveredLocalUrl } from "../utils/format";
 import { ArchitectureDiagram } from "./ArchitectureDiagram";
 import { ServiceDiscoveryCard } from "./ServiceDiscoveryCard";
 
@@ -101,6 +101,7 @@ export function ArchitectureDiscoveryPanel({ projectId, existingExpectedModel, e
   const [healthUrlInput, setHealthUrlInput] = useState("");
   const [traceUrlInput, setTraceUrlInput] = useState("");
   const [logUrlInput, setLogUrlInput] = useState("");
+  const [alertUrlInput, setAlertUrlInput] = useState("");
   const [selections, setSelections] = useState<Record<string, SelectionEntry>>({});
   const [draftText, setDraftText] = useState("");
   const [draftBaseline, setDraftBaseline] = useState<ExpectedObservabilityModel | null | undefined>(undefined);
@@ -210,10 +211,11 @@ export function ArchitectureDiscoveryPanel({ projectId, existingExpectedModel, e
     setRouteOverrides(nextRoutes);
     setMethodOverrides(nextMethods);
     setLogServiceLabelInput(existingTarget.logServiceLabel ?? onboarding.suggestedTargetConfig.logServiceLabel ?? "");
-    setPrometheusUrlInput(existingTarget.prometheusBaseUrl ?? onboarding.suggestedTargetConfig.prometheusBaseUrl ?? "");
-    setHealthUrlInput(existingTarget.healthBaseUrl ?? onboarding.suggestedTargetConfig.healthBaseUrl ?? "");
-    setTraceUrlInput(existingTarget.traceBackendUrl ?? onboarding.suggestedTargetConfig.traceBackendUrl ?? "");
-    setLogUrlInput(existingTarget.logBackendUrl ?? onboarding.suggestedTargetConfig.logBackendUrl ?? "");
+    setPrometheusUrlInput(existingTarget.prometheusBaseUrl ?? (normalizeDiscoveredLocalUrl(onboarding.suggestedTargetConfig.prometheusBaseUrl) || ""));
+    setHealthUrlInput(existingTarget.healthBaseUrl ?? (normalizeDiscoveredLocalUrl(onboarding.suggestedTargetConfig.healthBaseUrl) || ""));
+    setTraceUrlInput(existingTarget.traceBackendUrl ?? (normalizeDiscoveredLocalUrl(onboarding.suggestedTargetConfig.traceBackendUrl) || ""));
+    setLogUrlInput(existingTarget.logBackendUrl ?? (normalizeDiscoveredLocalUrl(onboarding.suggestedTargetConfig.logBackendUrl) || ""));
+    setAlertUrlInput(existingTarget.alertBackendUrl ?? (normalizeDiscoveredLocalUrl(onboarding.suggestedTargetConfig.alertBackendUrl) || normalizeDiscoveredLocalUrl(onboarding.suggestedTargetConfig.prometheusBaseUrl) || ""));
   }
 
   useEffect(() => {
@@ -391,12 +393,33 @@ export function ArchitectureDiscoveryPanel({ projectId, existingExpectedModel, e
     const nextModel = buildCandidateModel();
     if (!nextModel) return;
 
+    const suggestedServiceHealth: Record<string, string> = {};
+    for (const [svcName, svcUrl] of Object.entries(githubResult.suggestedTargetConfig.serviceHealthUrls ?? {})) {
+      const normalized = normalizeDiscoveredLocalUrl(svcUrl);
+      if (normalized) suggestedServiceHealth[svcName] = normalized;
+    }
+    for (const svc of githubResult.services ?? []) {
+      if (svc.role !== "application" || suggestedServiceHealth[svc.name]) continue;
+      const hostPort = svc.portBindings?.find((b) => typeof b.publishedPort === "number")?.publishedPort;
+      if (hostPort) suggestedServiceHealth[svc.name] = `http://127.0.0.1:${hostPort}`;
+    }
+    const mergedServiceHealth = { ...suggestedServiceHealth, ...(existingTarget.serviceHealthUrls ?? {}) };
+    const selectedHealthRec =
+      chosen.find((rec) => rec.requirement.signal === "health" && rec.requirement.endpoint === "/ready") ??
+      chosen.find((rec) => rec.requirement.signal === "health");
+    const defaultSuggestedHealth = normalizeDiscoveredLocalUrl(githubResult.suggestedTargetConfig.healthBaseUrl);
+    const matchedHealthUrl = selectedHealthRec ? mergedServiceHealth[selectedHealthRec.serviceName] : undefined;
+    const effectiveHealthUrl = existingTarget.healthBaseUrl
+      ?? (healthUrlInput.trim() && healthUrlInput.trim() !== defaultSuggestedHealth ? healthUrlInput.trim() : (matchedHealthUrl ?? healthUrlInput.trim()));
+
     const nextTarget: ProjectTargetConfig = {
       ...existingTarget,
       ...(prometheusUrlInput.trim() ? { prometheusBaseUrl: prometheusUrlInput.trim() } : {}),
-      ...(healthUrlInput.trim() ? { healthBaseUrl: healthUrlInput.trim() } : {}),
+      ...(effectiveHealthUrl ? { healthBaseUrl: effectiveHealthUrl } : {}),
+      ...(Object.keys(mergedServiceHealth).length > 0 ? { serviceHealthUrls: mergedServiceHealth } : {}),
       ...(traceUrlInput.trim() ? { traceBackendUrl: traceUrlInput.trim() } : {}),
       ...(logUrlInput.trim() ? { logBackendUrl: logUrlInput.trim() } : {}),
+      ...(alertUrlInput.trim() ? { alertBackendUrl: alertUrlInput.trim() } : {}),
       ...(logServiceLabelInput.trim() ? { logServiceLabel: logServiceLabelInput.trim() } : {})
     };
     const metricConfigs = { ...(existingTarget.metricConfigs ?? {}) };
@@ -434,8 +457,9 @@ export function ArchitectureDiscoveryPanel({ projectId, existingExpectedModel, e
       // If a suggested telemetry URL fails network policy validation, fall back to saving metricConfigs with existingTarget.
       let urlFallbackNotice = "";
       if (
-        nextTarget.prometheusBaseUrl || nextTarget.healthBaseUrl || nextTarget.traceBackendUrl ||
-        nextTarget.logBackendUrl || nextTarget.alertBackendUrl || nextTarget.logServiceLabel || nextTarget.metricConfigs
+        nextTarget.prometheusBaseUrl || nextTarget.healthBaseUrl || nextTarget.serviceHealthUrls ||
+        nextTarget.traceBackendUrl || nextTarget.logBackendUrl || nextTarget.alertBackendUrl ||
+        nextTarget.logServiceLabel || nextTarget.metricConfigs
       ) {
         try {
           await api.saveProjectTargetConfig(projectId, nextTarget);
@@ -824,8 +848,13 @@ export function ArchitectureDiscoveryPanel({ projectId, existingExpectedModel, e
           </div>
           <div>
             <label className="form-label small" htmlFor="onboarding-log-url">Log backend URL (Loki)</label>
-            <input id="onboarding-log-url" className="form-control form-control-sm" placeholder="http://localhost:3100"
+            <input id="onboarding-log-url" className="form-control form-control-sm" placeholder="http://127.0.0.1:3100"
               value={logUrlInput} onChange={(e) => setLogUrlInput(e.target.value)} />
+          </div>
+          <div>
+            <label className="form-label small" htmlFor="onboarding-alert-url">Alert rules base URL</label>
+            <input id="onboarding-alert-url" className="form-control form-control-sm" placeholder="Defaults to Prometheus URL"
+              value={alertUrlInput} onChange={(e) => setAlertUrlInput(e.target.value)} />
           </div>
         </div>
         {githubResult.humanInputs.length > 0 && <ul className="small text-muted mt-2 mb-0">

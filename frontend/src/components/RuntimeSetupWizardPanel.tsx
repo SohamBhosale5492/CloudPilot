@@ -1,8 +1,9 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useApi } from "../api/ApiProvider";
 import { getErrorMessage } from "../api/client";
 import type { ProjectTargetConfig } from "../types/api";
 import type { GitHubOnboardingDiscoveryResult } from "../types/architecture";
+import { normalizeDiscoveredLocalUrl } from "../utils/format";
 import type {
   ConnectionTestStatus,
   DeploymentEnvironment,
@@ -76,6 +77,33 @@ export function RuntimeSetupWizardPanel({ projectId, existingTargetConfig, exist
   const [generating, setGenerating] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
+  const dirtyFieldsRef = useRef<Set<string>>(new Set());
+
+  const discoveredSuggested = discovery?.suggestedTargetConfig;
+  const discoveredServiceHealthMap: Record<string, string> = {};
+  for (const [svcName, svcUrl] of Object.entries(discoveredSuggested?.serviceHealthUrls ?? {})) {
+    const normalized = normalizeDiscoveredLocalUrl(svcUrl);
+    if (normalized) discoveredServiceHealthMap[svcName] = normalized;
+  }
+  for (const svc of (discovery?.services ?? []).filter((s) => s.role === "application")) {
+    if (discoveredServiceHealthMap[svc.name]) continue;
+    const hostPort = svc.portBindings?.find((b) => typeof b.publishedPort === "number")?.publishedPort;
+    if (hostPort) discoveredServiceHealthMap[svc.name] = `http://127.0.0.1:${hostPort}`;
+  }
+  const modelRequirements = existingExpectedModel && typeof existingExpectedModel === "object"
+    && Array.isArray((existingExpectedModel as { requirements?: unknown[] }).requirements)
+    ? (existingExpectedModel as { requirements: Array<{ signal?: string; serviceName?: string; endpoint?: string }> }).requirements
+    : [];
+  const selectedHealthService = (
+    modelRequirements.find((r) => r.signal === "health" && r.endpoint === "/ready" && typeof r.serviceName === "string") ??
+    modelRequirements.find((r) => r.signal === "health" && typeof r.serviceName === "string")
+  )?.serviceName;
+  const suggestedHealthUrl = (selectedHealthService ? discoveredServiceHealthMap[selectedHealthService] : undefined)
+    || normalizeDiscoveredLocalUrl(discoveredSuggested?.healthBaseUrl);
+  const suggestedPromUrl = normalizeDiscoveredLocalUrl(discoveredSuggested?.prometheusBaseUrl);
+  const suggestedLokiUrl = normalizeDiscoveredLocalUrl(discoveredSuggested?.logBackendUrl);
+  const suggestedTraceUrl = normalizeDiscoveredLocalUrl(discoveredSuggested?.traceBackendUrl);
+  const suggestedAlertUrl = normalizeDiscoveredLocalUrl(discoveredSuggested?.alertBackendUrl) || suggestedPromUrl;
 
   useEffect(() => {
     setPrometheusUrl(targetCfg.prometheusBaseUrl ?? "");
@@ -86,6 +114,33 @@ export function RuntimeSetupWizardPanel({ projectId, existingTargetConfig, exist
     setLogLabel(targetCfg.logServiceLabel ?? "service");
     setAlertUrl(targetCfg.alertBackendUrl ?? "");
   }, [existingTargetConfig]);
+
+  useEffect(() => {
+    if (!discovery) return;
+    const dirty = dirtyFieldsRef.current;
+    if (!targetCfg.prometheusBaseUrl && !dirty.has("prometheus") && suggestedPromUrl) {
+      setPrometheusUrl((prev) => prev.trim() ? prev : suggestedPromUrl);
+    }
+    if (!targetCfg.healthBaseUrl && !dirty.has("health") && suggestedHealthUrl) {
+      setHealthUrl((prev) => prev.trim() ? prev : suggestedHealthUrl);
+    }
+    if (!targetCfg.traceBackendUrl && !dirty.has("trace") && suggestedTraceUrl) {
+      setTraceUrl((prev) => prev.trim() ? prev : suggestedTraceUrl);
+    }
+    if (!targetCfg.logBackendUrl && !dirty.has("log") && suggestedLokiUrl) {
+      setLogUrl((prev) => prev.trim() ? prev : suggestedLokiUrl);
+    }
+    if (!targetCfg.alertBackendUrl && !dirty.has("alert") && suggestedAlertUrl) {
+      setAlertUrl((prev) => prev.trim() ? prev : suggestedAlertUrl);
+    }
+    if (!targetCfg.logServiceLabel && !dirty.has("logLabel") && discoveredSuggested?.logServiceLabel) {
+      setLogLabel(discoveredSuggested.logServiceLabel);
+    }
+    if ((!targetCfg.serviceHealthUrls || Object.keys(targetCfg.serviceHealthUrls).length === 0) &&
+        !dirty.has("serviceHealth") && Object.keys(discoveredServiceHealthMap).length > 0) {
+      setServiceHealthUrls((prev) => Object.keys(prev).length > 0 ? prev : discoveredServiceHealthMap);
+    }
+  }, [discovery, existingTargetConfig]);
 
   useEffect(() => {
     if (typeof api.getProjectRuntimeSetup !== "function") return;
@@ -344,32 +399,45 @@ export function RuntimeSetupWizardPanel({ projectId, existingTargetConfig, exist
       {connectionMode === "direct" ? (
         <div className="draft-box mb-3">
           <h3 className="h6">Direct telemetry endpoints &amp; connection test</h3>
-          <div className="detail-grid mb-2">
-            <div>
-              <label className="form-label small" htmlFor="wizard-health-url">Health base URL</label>
-              <input id="wizard-health-url" className="form-control form-control-sm" value={healthUrl} onChange={(e) => setHealthUrl(e.target.value)} placeholder={singleDiscoveredHealthPlaceholder} />
-            </div>
-            <div>
-              <label className="form-label small" htmlFor="wizard-prom-url">Prometheus base URL</label>
-              <input id="wizard-prom-url" className="form-control form-control-sm" value={prometheusUrl} onChange={(e) => setPrometheusUrl(e.target.value)} placeholder="http://127.0.0.1:9090" />
-            </div>
-            <div>
-              <label className="form-label small" htmlFor="wizard-loki-url">Loki base URL</label>
-              <input id="wizard-loki-url" className="form-control form-control-sm" value={logUrl} onChange={(e) => setLogUrl(e.target.value)} placeholder="http://127.0.0.1:3100" />
-            </div>
-            <div>
-              <label className="form-label small" htmlFor="wizard-log-label">Loki service label</label>
-              <input id="wizard-log-label" className="form-control form-control-sm" value={logLabel} onChange={(e) => setLogLabel(e.target.value)} placeholder="service" />
-            </div>
-            <div>
-              <label className="form-label small" htmlFor="wizard-trace-url">Jaeger base URL</label>
-              <input id="wizard-trace-url" className="form-control form-control-sm" value={traceUrl} onChange={(e) => setTraceUrl(e.target.value)} placeholder="http://127.0.0.1:16686" />
-            </div>
-            <div>
-              <label className="form-label small" htmlFor="wizard-alert-url">Alert rules base URL (optional)</label>
-              <input id="wizard-alert-url" className="form-control form-control-sm" value={alertUrl} onChange={(e) => setAlertUrl(e.target.value)} placeholder="Defaults to Prometheus URL" />
-            </div>
-          </div>
+          {(() => {
+            const renderSource = (savedVal: string | undefined, suggestedVal: string, testKey: string) => {
+              const testStatus = connectionTests[testKey]?.status;
+              if (savedVal && (testStatus === "runtime_verified" || testStatus === "connection_successful")) {
+                return <span className="ms-1 text-success fw-normal">(Saved &amp; validated)</span>;
+              }
+              if (savedVal) return <span className="ms-1 text-muted fw-normal">(Saved)</span>;
+              if (suggestedVal) return <span className="ms-1 text-primary fw-normal">(Discovered — unsaved)</span>;
+              return null;
+            };
+            return (
+              <div className="detail-grid mb-2">
+                <div>
+                  <label className="form-label small" htmlFor="wizard-health-url">Health base URL{renderSource(targetCfg.healthBaseUrl, suggestedHealthUrl, "health")}</label>
+                  <input id="wizard-health-url" className="form-control form-control-sm" value={healthUrl} onChange={(e) => { dirtyFieldsRef.current.add("health"); setHealthUrl(e.target.value); }} placeholder={singleDiscoveredHealthPlaceholder} />
+                </div>
+                <div>
+                  <label className="form-label small" htmlFor="wizard-prom-url">Prometheus base URL{renderSource(targetCfg.prometheusBaseUrl, suggestedPromUrl, "prometheus")}</label>
+                  <input id="wizard-prom-url" className="form-control form-control-sm" value={prometheusUrl} onChange={(e) => { dirtyFieldsRef.current.add("prometheus"); setPrometheusUrl(e.target.value); }} placeholder="http://127.0.0.1:9090" />
+                </div>
+                <div>
+                  <label className="form-label small" htmlFor="wizard-loki-url">Loki base URL{renderSource(targetCfg.logBackendUrl, suggestedLokiUrl, "loki")}</label>
+                  <input id="wizard-loki-url" className="form-control form-control-sm" value={logUrl} onChange={(e) => { dirtyFieldsRef.current.add("loki"); setLogUrl(e.target.value); }} placeholder="http://127.0.0.1:3100" />
+                </div>
+                <div>
+                  <label className="form-label small" htmlFor="wizard-log-label">Loki service label</label>
+                  <input id="wizard-log-label" className="form-control form-control-sm" value={logLabel} onChange={(e) => { dirtyFieldsRef.current.add("logLabel"); setLogLabel(e.target.value); }} placeholder="service" />
+                </div>
+                <div>
+                  <label className="form-label small" htmlFor="wizard-trace-url">Jaeger base URL{renderSource(targetCfg.traceBackendUrl, suggestedTraceUrl, "jaeger")}</label>
+                  <input id="wizard-trace-url" className="form-control form-control-sm" value={traceUrl} onChange={(e) => { dirtyFieldsRef.current.add("trace"); setTraceUrl(e.target.value); }} placeholder="http://127.0.0.1:16686" />
+                </div>
+                <div>
+                  <label className="form-label small" htmlFor="wizard-alert-url">Alert rules base URL (optional){renderSource(targetCfg.alertBackendUrl, suggestedAlertUrl, "alerts")}</label>
+                  <input id="wizard-alert-url" className="form-control form-control-sm" value={alertUrl} onChange={(e) => { dirtyFieldsRef.current.add("alert"); setAlertUrl(e.target.value); }} placeholder="Defaults to Prometheus URL" />
+                </div>
+              </div>
+            );
+          })()}
           {environment === "local_computer" && discoveredServicePorts.length > 0 && (
             <div className="mb-2">
               <div className="small text-muted mb-1">

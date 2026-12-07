@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RemediationProposalPage } from "./RemediationProposalPage";
@@ -205,5 +205,113 @@ describe("RemediationProposalPage", () => {
     expect(screen.getByText(/reuses the existing verified correction without creating a new commit/i)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Prepare verified recovery artifact" })).toBeInTheDocument();
     expect(screen.getByLabelText("PR delivery mode")).toHaveValue("regular");
+  });
+
+  it("polls every 3s while approved proposal is processing, updates PR link in place, and stops on success", async () => {
+    vi.useFakeTimers();
+    try {
+      api.getRemediationProposal
+        .mockResolvedValueOnce({ ...pending(true), approvalState: "approved", status: "pending", prDeliveryStatus: "not_started", approvedArtifactHash: "b".repeat(64) })
+        .mockResolvedValueOnce({ ...pending(true), approvalState: "approved", status: "running", prDeliveryStatus: "in_progress", approvedArtifactHash: "b".repeat(64), execution: { id: "exec-1", status: "execution_started", stage: "pull_request", attemptNumber: 1, commitSha: null, branchName: null, pullRequestNumber: null, pullRequestUrl: null, failureCode: null, updatedAt: "2026-12-08T00:00:00Z" } })
+        .mockResolvedValueOnce({
+          ...pending(true),
+          approvalState: "approved",
+          status: "open",
+          prDeliveryStatus: "pr_created",
+          approvedArtifactHash: "b".repeat(64),
+          execution: {
+            id: "exec-1",
+            status: "completed",
+            stage: "pull_request",
+            attemptNumber: 1,
+            commitSha: "d".repeat(40),
+            branchName: "cloudpilot/remediation/test",
+            pullRequestNumber: 1,
+            pullRequestUrl: "https://github.com/octo/demo/pull/1",
+            failureCode: null,
+            updatedAt: "2026-12-08T00:00:06Z"
+          }
+        });
+
+      render(<MemoryRouter initialEntries={["/proposals/proposal-1"]}><Routes>
+        <Route path="/proposals/:proposalId" element={<RemediationProposalPage />} />
+      </Routes></MemoryRouter>);
+
+      await act(async () => { await vi.runAllTicks(); });
+      expect(screen.getByText(/Creating pull request\.\.\./)).toBeInTheDocument();
+      expect(api.getRemediationProposal).toHaveBeenCalledTimes(1);
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+      expect(api.getRemediationProposal).toHaveBeenCalledTimes(2);
+      expect(screen.getByText(/Creating pull request\.\.\./)).toBeInTheDocument();
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+      expect(api.getRemediationProposal).toHaveBeenCalledTimes(3);
+      expect(screen.queryByText(/Creating pull request\.\.\./)).not.toBeInTheDocument();
+      expect(screen.getByRole("link", { name: "#1" })).toHaveAttribute("href", "https://github.com/octo/demo/pull/1");
+
+      // Polling stops once PR creation succeeds
+      await act(async () => { await vi.advanceTimersByTimeAsync(9000); });
+      expect(api.getRemediationProposal).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("stops polling on terminal failure, avoids overlapping polls, preserves errors, and aborts on unmount", async () => {
+    vi.useFakeTimers();
+    try {
+      let resolveSlowPoll!: (value: unknown) => void;
+      api.getRemediationProposal
+        .mockResolvedValueOnce({ ...pending(true), approvalState: "approved", status: "pending", approvedArtifactHash: "b".repeat(64) })
+        .mockImplementationOnce(() => new Promise((resolve) => { resolveSlowPoll = resolve; }))
+        .mockRejectedValueOnce(new Error("Temporary network timeout"))
+        .mockResolvedValueOnce({
+          ...pending(true),
+          approvalState: "approved",
+          status: "failed",
+          prDeliveryStatus: "failed",
+          approvedArtifactHash: "b".repeat(64),
+          execution: {
+            id: "exec-1", status: "manual_review_required", stage: "pull_request", attemptNumber: 1,
+            commitSha: "d".repeat(40), branchName: "cloudpilot/remediation/test", pullRequestNumber: null,
+            pullRequestUrl: null, failureCode: "github_write_rejected", updatedAt: "2026-12-08T00:00:09Z"
+          }
+        });
+
+      const view = render(<MemoryRouter initialEntries={["/proposals/proposal-1"]}><Routes>
+        <Route path="/proposals/:proposalId" element={<RemediationProposalPage />} />
+      </Routes></MemoryRouter>);
+
+      await act(async () => { await vi.runAllTicks(); });
+      expect(api.getRemediationProposal).toHaveBeenCalledTimes(1);
+
+      // Slow poll starts at 3s and does not overlap even if more time passes before it resolves
+      await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+      expect(api.getRemediationProposal).toHaveBeenCalledTimes(2);
+      await act(async () => { await vi.advanceTimersByTimeAsync(6000); });
+      expect(api.getRemediationProposal).toHaveBeenCalledTimes(2);
+
+      await act(async () => {
+        resolveSlowPoll({ ...pending(true), approvalState: "approved", status: "running", approvedArtifactHash: "b".repeat(64) });
+      });
+
+      // Transient poll error preserves proposal view and displays error message
+      await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+      expect(api.getRemediationProposal).toHaveBeenCalledTimes(3);
+      expect(screen.getByText("Temporary network timeout")).toBeInTheDocument();
+      expect(screen.getByText(/Creating pull request\.\.\./)).toBeInTheDocument();
+
+      // Terminal failure stops further polling
+      await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+      expect(api.getRemediationProposal).toHaveBeenCalledTimes(4);
+      expect(screen.getByText(/github_write_rejected/)).toBeInTheDocument();
+      await act(async () => { await vi.advanceTimersByTimeAsync(9000); });
+      expect(api.getRemediationProposal).toHaveBeenCalledTimes(4);
+
+      view.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

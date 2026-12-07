@@ -79,8 +79,8 @@ export function SectionHeading({ title, detail }: { title: string; detail?: stri
   return <div className="section-heading"><div><h2>{title}</h2>{detail && <p>{detail}</p>}</div></div>;
 }
 
-export function DataTable({ children }: { children: ReactNode }) {
-  return <div className="table-responsive"><table className="table align-middle data-table">{children}</table></div>;
+export function DataTable({ children, className }: { children: ReactNode; className?: string }) {
+  return <div className="table-responsive"><table className={`table align-middle data-table${className ? ` ${className}` : ""}`}>{children}</table></div>;
 }
 
 export function EmptyPageIcon() {

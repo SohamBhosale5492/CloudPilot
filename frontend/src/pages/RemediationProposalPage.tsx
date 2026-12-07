@@ -8,6 +8,29 @@ import { WorkerStatusBanner } from "../components/WorkerStatusBanner";
 import type { RemediationProposal } from "../types/api";
 import { formatDate, formatJson } from "../utils/format";
 
+const TERMINAL_PROPOSAL_STATUSES = new Set(["open", "merged", "closed", "failed", "cancelled"]);
+const TERMINAL_EXECUTION_STATUSES = new Set([
+  "completed",
+  "failed",
+  "manual_review_required",
+  "reconciliation_in_progress",
+  "reconciliation_resolved"
+]);
+const ACTIVE_PROPOSAL_STATUSES = new Set(["pending", "queued", "running", "executing"]);
+const ACTIVE_EXECUTION_STATUSES = new Set(["queued", "execution_started", "commit_verified", "branch_verified"]);
+const PROPOSAL_POLL_INTERVAL_MS = 3000;
+
+export function shouldPollProposal(proposal: RemediationProposal | undefined): boolean {
+  if (!proposal || proposal.approvalState !== "approved") return false;
+  if (TERMINAL_PROPOSAL_STATUSES.has(proposal.status)) return false;
+  if (proposal.execution?.pullRequestUrl) return false;
+  if (proposal.execution?.status && TERMINAL_EXECUTION_STATUSES.has(proposal.execution.status)) return false;
+  return (
+    ACTIVE_PROPOSAL_STATUSES.has(proposal.status) ||
+    Boolean(proposal.execution?.status && ACTIVE_EXECUTION_STATUSES.has(proposal.execution.status))
+  );
+}
+
 export function RemediationProposalPage() {
   const { proposalId = "" } = useParams();
   const api = useApi();
@@ -16,6 +39,7 @@ export function RemediationProposalPage() {
   type ProposalAction = "prepare" | "approve" | "reject" | "recover" | "reconcile" | "replace" | "cancel" | "archive" | "restore";
   const [action, setAction] = useState<ProposalAction | null>(null);
   const actionInFlightRef = useRef(false);
+  const pollInFlightRef = useRef(false);
   const [confirmCancel, setConfirmCancel] = useState(false);
   const [pullRequestMode, setPullRequestMode] = useState<"regular" | "draft">("regular");
   const [reviewed, setReviewed] = useState(false);
@@ -76,6 +100,52 @@ export function RemediationProposalPage() {
   }
 
   const proposal = current?.proposal;
+  const isPolling = shouldPollProposal(proposal);
+
+  useEffect(() => {
+    if (!isPolling) return;
+    let cancelled = false;
+    let timerId: ReturnType<typeof setTimeout> | undefined;
+    let activeController: AbortController | null = null;
+
+    const scheduleNext = () => {
+      if (cancelled) return;
+      timerId = setTimeout(() => { void pollOnce(); }, PROPOSAL_POLL_INTERVAL_MS);
+    };
+
+    const pollOnce = async () => {
+      if (cancelled) return;
+      if (pollInFlightRef.current || actionInFlightRef.current) {
+        scheduleNext();
+        return;
+      }
+      pollInFlightRef.current = true;
+      const controller = new AbortController();
+      activeController = controller;
+      try {
+        const nextProposal = await api.getRemediationProposal(proposalId, { signal: controller.signal });
+        if (!cancelled && !controller.signal.aborted) {
+          setState({ id: proposalId, proposal: nextProposal });
+        }
+      } catch (error: unknown) {
+        if (!cancelled && !controller.signal.aborted) {
+          setMessage(getErrorMessage(error));
+        }
+      } finally {
+        pollInFlightRef.current = false;
+        if (activeController === controller) activeController = null;
+        if (!cancelled) scheduleNext();
+      }
+    };
+
+    scheduleNext();
+    return () => {
+      cancelled = true;
+      if (timerId !== undefined) clearTimeout(timerId);
+      activeController?.abort();
+    };
+  }, [api, proposalId, isPolling]);
+
   const plan = proposal?.plan && typeof proposal.plan === "object" ? proposal.plan as Record<string, unknown> : null;
   const replacementPlan = plan?.replacement && typeof plan.replacement === "object"
     ? plan.replacement as Record<string, unknown>
@@ -170,7 +240,7 @@ export function RemediationProposalPage() {
         {proposal.permissions?.approve && <button className="btn btn-outline-danger" type="button" disabled={action !== null}
           onClick={() => void runAction("reject")}>{action === "reject" ? "Rejecting…" : "Reject proposal"}</button>}
       </div>}
-      {proposal.approvalState === "approved" && proposal.status === "pending" && <div className="alert alert-info mt-3" role="status">Approved artifact is eligible for execution. An enabled remediation worker may create a pull request automatically (manual review and merge always required).</div>}
+      {isPolling && <div className="alert alert-info mt-3" role="status"><strong>Creating pull request...</strong> Checking status automatically every 3 seconds while the remediation worker processes the approved artifact (manual review and merge always required).</div>}
       {proposal.approvalState === "invalidated" && <div className="alert alert-warning mt-3" role="alert"><strong>Proposal invalidated.</strong> {proposal.invalidationReason ?? "This proposal is stale and can no longer be approved."}</div>}
       {(() => {
         const canCancel = Boolean(proposal.permissions?.cancel);

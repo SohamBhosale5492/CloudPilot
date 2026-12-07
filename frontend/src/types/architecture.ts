@@ -189,6 +189,7 @@ export interface GitHubOnboardingDiscoveryResult {
   suggestedTargetConfig: {
     prometheusBaseUrl?: string;
     healthBaseUrl?: string;
+    serviceHealthUrls?: Record<string, string>;
     traceBackendUrl?: string;
     logBackendUrl?: string;
     logServiceLabel?: string;

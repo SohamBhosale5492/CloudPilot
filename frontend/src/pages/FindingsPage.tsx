@@ -82,7 +82,7 @@ export function FindingsPage() {
   if (routeProjectId && routeScanId && scansError instanceof ApiError && scansError.status === 404) return <NotFoundState label="Scan" />;
 
   return <>
-    <PageHeading title="Findings" description="Findings are available under a project and selected record. Adopted copies are labeled separately; legacy records without provenance are marked unverified." />
+    <PageHeading title="Findings" description="Review observability check results, supporting evidence, and available remediation actions for a selected scan." />
     <div className="filter-row"><ProjectPicker value={projectId} onChange={(id) => { setProjectId(id); setScanId(""); setScanCursor(undefined); setScanTrail([]); }} />
       {projectId && <div className="project-picker"><label className="form-label" htmlFor="scan-picker">Scan</label>
         <select id="scan-picker" className="form-select" value={scanId} onChange={(event) => setScanId(event.target.value)} disabled={scansLoading && !scans.length}>
@@ -92,11 +92,11 @@ export function FindingsPage() {
         {scans.length > 0 && <CursorPager hasMore={scansHasMore} canGoBack={scanTrail.length > 0} loading={scansLoading} onPrevious={previousScanPage} onNext={nextScanPage} />}
       </div>}
     </div>
-    {!projectId || !scanId ? <EmptyState title="Choose a project and scan" detail="The API returns findings for one selected scan at a time." /> : <>
+    {!projectId || !scanId ? <EmptyState title="Choose a project and scan" detail="Select a project and scan above to view findings." /> : <>
       {findings.error != null && <ErrorState error={findings.error} onRetry={findings.refresh} />}
       {findings.loading && !findings.page ? <Loading label="Loading findings" /> : findings.page?.items.length === 0 ?
-        <EmptyState title="No findings on this page" detail={findings.canGoBack ? "This cursor page returned no findings." : "This scan returned no findings."} /> :
-        findings.page && <DataTable><thead><tr><th>Rule</th><th>Signal</th><th>Outcome</th><th>Expected / observed</th><th>Reason</th><th>Evidence</th><th></th></tr></thead><tbody>
+        <EmptyState title="No findings on this page" detail={findings.canGoBack ? "No more findings on this page." : "This scan returned no findings."} /> :
+        findings.page && <DataTable className="findings-table"><thead><tr><th>Rule</th><th>Signal</th><th>Outcome</th><th>Expected / observed</th><th>Reason</th><th>Evidence</th><th>Action</th></tr></thead><tbody>
           {findings.page.items.map((finding) => <tr key={finding.id}>
             <td><strong>{finding.ruleId}</strong><small className="table-subtext">v{finding.ruleVersion} · {finding.requirementId}</small></td>
             <td>{finding.signal}</td><td><StatusBadge status={finding.outcome} /></td>
@@ -106,10 +106,9 @@ export function FindingsPage() {
               onClick={() => void createProposal(finding.id)}>{proposalRequest.findingId === finding.id ? "Creating…" : "Create proposal"}</button>}{finding.outcome === "inconclusive" && finding.signal === "metric" && <span className="small text-muted">{/insufficient samples|< 2 scrapes/i.test(finding.observed) ? "Metric warming up — awaiting additional scrapes (no remediation needed)" : /startup|idle post-restart|zero service request activity/i.test(finding.observed) ? "Warming up after restart — awaiting traffic (no remediation needed)" : "Existing metric — awaiting activity (no remediation needed)"}</span>}{finding.outcome === "unknown" && /network security policy|telemetry network (?:security )?policy|prohibited|SSRF/i.test(`${finding.observed} ${finding.reason}`) && <span className="small text-muted">Blocked by deployment network policy — unreachable or prohibited target (not missing instrumentation). Hosted inspection of localhost or private services requires a secure runtime connector.</span>}</td>
           </tr>)}
         </tbody></DataTable>}
-      {findings.page && <CursorPager hasMore={findings.page.hasMore} canGoBack={findings.canGoBack} loading={findings.loading} onPrevious={findings.previous} onNext={findings.next} />}
+      {findings.page && <CursorPager hasMore={findings.page.hasMore} canGoBack={findings.canGoBack} loading={findings.loading} onPrevious={findings.previous} onNext={findings.next} summary={`Showing ${findings.page.items.length} findings`} />}
       <div className="back-link"><Link to={`/projects/${encodeURIComponent(projectId)}`}>Back to project</Link></div>
     </>}
     {proposalRequest.error && <div className="alert alert-danger" role="alert"><div>Proposal could not be created: {proposalRequest.error}</div>{(proposalRequest.existingProposalId || proposalRequest.pullRequestUrl) && <div className="mt-2 d-flex flex-wrap gap-3">{proposalRequest.existingProposalId && <Link to={`/proposals/${encodeURIComponent(proposalRequest.existingProposalId)}`}>Open existing proposal</Link>}{proposalRequest.pullRequestUrl && <a href={proposalRequest.pullRequestUrl} target="_blank" rel="noreferrer">Open existing pull request</a>}</div>}</div>}
-    {findings.page?.items.some((finding) => finding.outcome === "gap") && <p className="small text-muted">Proposals use the persisted finding and verified organization repository binding. The legacy remediation endpoint remains disabled.</p>}
   </>;
 }

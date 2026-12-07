@@ -160,4 +160,51 @@ describe("FindingsPage approved-artifact proposal action", () => {
     expect(screen.getByText(/secure runtime connector/i)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Create proposal" })).not.toBeInTheDocument();
   });
+
+  it("hides pagination when all findings fit on one page, removes legacy notice, and paginates multi-page results cleanly", async () => {
+    render(<MemoryRouter><FindingsPage /></MemoryRouter>);
+    fireEvent.click(screen.getByRole("button", { name: "Choose test project" }));
+    fireEvent.change(await screen.findByLabelText("Scan"), { target: { value: "scan-1" } });
+
+    expect(await screen.findByText("Metric missing")).toBeInTheDocument();
+    expect(screen.queryByRole("navigation", { name: "Results pages" })).not.toBeInTheDocument();
+    expect(screen.queryByText(/legacy remediation endpoint/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Cursor-paginated results/i)).not.toBeInTheDocument();
+
+    cleanup();
+    api.listFindings.mockImplementation(async (_projectId: string, _scanId: string, opts?: { cursor?: string }) => {
+      if (!opts?.cursor) {
+        return {
+          items: [{
+            id: "finding-1", tenantId: "tenant-1", projectId: "project-1", scanId: "scan-1",
+            ruleId: "request-metric", ruleVersion: "1", requirementId: "requests", signal: "metric",
+            outcome: "pass", expected: ">= 1", observed: "2", reason: "Page 1 item",
+            evidenceJson: {}, createdAt: "2026-01-01T00:00:02Z"
+          }],
+          hasMore: true,
+          nextCursor: "cursor-2"
+        };
+      }
+      return {
+        items: [{
+          id: "finding-2", tenantId: "tenant-1", projectId: "project-1", scanId: "scan-1",
+          ruleId: "log-rule", ruleVersion: "1", requirementId: "logs", signal: "log",
+          outcome: "pass", expected: "present", observed: "present", reason: "Page 2 item",
+          evidenceJson: {}, createdAt: "2026-01-01T00:00:03Z"
+        }],
+        hasMore: false
+      };
+    });
+
+    render(<MemoryRouter><FindingsPage /></MemoryRouter>);
+    fireEvent.click(screen.getByRole("button", { name: "Choose test project" }));
+    fireEvent.change(await screen.findByLabelText("Scan"), { target: { value: "scan-1" } });
+
+    expect(await screen.findByText("Page 1 item")).toBeInTheDocument();
+    expect(screen.getByText("Showing 1 findings")).toBeInTheDocument();
+    expect(screen.queryByText(/Cursor-paginated results/i)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Next" }));
+    expect(await screen.findByText("Page 2 item")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Previous" })).toBeEnabled();
+  });
 });

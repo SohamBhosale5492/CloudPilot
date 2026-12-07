@@ -104,10 +104,15 @@ test("synthesizes multi-service facts, config-gated metrics, Loki label, health,
 
   const plan = await synthesizeRepositoryOnboarding(files);
   assert.equal(plan.status, "success");
-  assert.equal(plan.suggestedTargetConfig.prometheusBaseUrl, "http://localhost:9090");
-  assert.equal(plan.suggestedTargetConfig.traceBackendUrl, "http://localhost:16686");
-  assert.equal(plan.suggestedTargetConfig.logBackendUrl, "http://localhost:3100");
-  assert.equal(plan.suggestedTargetConfig.healthBaseUrl, "http://localhost:4000");
+  assert.equal(plan.suggestedTargetConfig.prometheusBaseUrl, "http://127.0.0.1:9090");
+  assert.equal(plan.suggestedTargetConfig.alertBackendUrl, "http://127.0.0.1:9090");
+  assert.equal(plan.suggestedTargetConfig.traceBackendUrl, "http://127.0.0.1:16686");
+  assert.equal(plan.suggestedTargetConfig.logBackendUrl, "http://127.0.0.1:3100");
+  assert.equal(plan.suggestedTargetConfig.healthBaseUrl, "http://127.0.0.1:4002");
+  assert.deepEqual(plan.suggestedTargetConfig.serviceHealthUrls, {
+    gateway: "http://127.0.0.1:4000",
+    orders: "http://127.0.0.1:4002"
+  });
   assert.equal(plan.suggestedTargetConfig.logServiceLabel, "service");
 
   const metricRec = plan.recommendations.find((r) => r.signal === "metric" && r.requirement.signal === "metric" && r.requirement.metricName === "checkout_completed_total");
