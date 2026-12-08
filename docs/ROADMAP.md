@@ -30,22 +30,22 @@ A phase is complete only when acceptance evidence exists and the completion repo
 
 ## Phase 02 implementation notes
 - Initial architecture discovery supports a bounded allowlist of Docker Compose and Kubernetes YAML.
-- The normalized model and diagnostic contracts are documented in `phase-02/README.md`.
+- The normalized model and diagnostic contracts are documented in [`docs/phases/02-architecture-discovery.md`](phases/02-architecture-discovery.md).
 - Phase 02 remains pending human review and is not marked complete by this note.
 
 ## Phase 03 implementation notes
 - Defines a versioned expected-observability requirements model for metrics, logs, traces, health checks, and alerts.
-- The model contract, examples, and limitations are documented in `phase-03/README.md`.
+- The model contract, examples, and limitations are documented in [`docs/phases/03-expected-observability.md`](phases/03-expected-observability.md).
 - Phase 03 remains pending human review and is not marked complete by this note.
 
 ## Phase 04 implementation notes
 - Read-only inspectors return typed, provenance-aware evidence with explicit available, complete, and diagnostic states.
-- The inspector contracts, adapters, and limitations are documented in `phase-04/README.md`.
+- The inspector contracts, adapters, and limitations are documented in [`docs/phases/04-inspectors.md`](phases/04-inspectors.md).
 - Phase 04 remains pending human review and is not marked complete by this note.
 
 ## Phase 05 implementation notes
 - Deterministic gap engine evaluates expected observability requirements against pre-collected inspector evidence.
-- Outcome semantics, per-signal rules, configuration contract, and known limitations are documented in `phase-05/README.md`.
+- Outcome semantics, per-signal rules, configuration contract, and known limitations are documented in [`docs/phases/05-gap-engine.md`](phases/05-gap-engine.md).
 - Phase 05 remains pending human review and is not marked complete by this note.
 
 ## Phase 06 implementation notes
