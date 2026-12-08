@@ -10,6 +10,7 @@ const { api } = vi.hoisted(() => ({
     archiveProject: vi.fn(),
     restoreProject: vi.fn(),
     deleteProject: vi.fn(),
+    getProjectDeletionSummary: vi.fn(),
     listScans: vi.fn(),
     startScan: vi.fn(),
     deleteScan: vi.fn()
@@ -53,6 +54,17 @@ describe("ProjectDetailPage resource lifecycle controls", () => {
     api.archiveProject.mockReset().mockResolvedValue({ project: { ...baseProject, archivedAt: "2026-11-28T12:00:00Z" }, replayed: false });
     api.restoreProject.mockReset().mockResolvedValue({ project: { ...baseProject, archivedAt: null }, replayed: false });
     api.deleteProject.mockReset().mockResolvedValue(undefined);
+    api.getProjectDeletionSummary.mockReset().mockResolvedValue({
+      projectId: "proj-1",
+      projectName: "Lifecycle Demo",
+      canDelete: true,
+      blockedReason: null,
+      blockedCode: null,
+      counts: {
+        scans: 2, findings: 7, remediations: 1, remediationExecutions: 0,
+        repositoryBindings: 1, discoverySnapshots: 1, runtimeSetups: 1, runtimeConnectors: 0, adoptions: 1
+      }
+    });
     api.listScans.mockReset().mockResolvedValue({
       items: [
         { id: "scan-running", tenantId: "tenant-1", projectId: "proj-1", status: "running", createdAt: "2026-11-28T01:00:00Z", startedAt: "2026-11-28T01:00:00Z", completedAt: null, error: null, attemptCount: 1 },
@@ -101,14 +113,25 @@ describe("ProjectDetailPage resource lifecycle controls", () => {
     expect(screen.getByRole("button", { name: "Start scan" })).toBeEnabled();
   });
 
-  it("shows impact dialog before deleting a project and keeps the page intact when deletion is blocked", async () => {
-    api.deleteProject.mockRejectedValueOnce(new Error("This project cannot be permanently deleted because it has organization governance, repository binding, or remediation audit evidence that must be preserved. Archive the project instead."));
+  it("shows impact dialog with summary, requires exact project name, and keeps the page intact when deletion is blocked", async () => {
+    api.deleteProject.mockRejectedValueOnce(new Error("This project has immutable remediation execution audit history that must be retained. Archive the project instead."));
     renderPage();
 
     fireEvent.click(await screen.findByRole("button", { name: "Delete project" }));
-    expect(screen.getByRole("dialog", { name: "Confirm project deletion" })).toBeInTheDocument();
+    expect(screen.getByRole("dialog", { name: "Confirm permanent project deletion" })).toBeInTheDocument();
+    expect(await screen.findByText(/Scans: 2 · Findings: 7/)).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: "Confirm permanent delete" }));
+    const confirmBtn = screen.getByRole("button", { name: "Confirm permanent delete" });
+    expect(confirmBtn).toBeDisabled();
+
+    fireEvent.change(screen.getByLabelText(/Type.*Lifecycle Demo/), { target: { value: "Wrong Name" } });
+    expect(confirmBtn).toBeDisabled();
+
+    fireEvent.change(screen.getByLabelText(/Type.*Lifecycle Demo/), { target: { value: "Lifecycle Demo" } });
+    expect(confirmBtn).toBeEnabled();
+
+    fireEvent.click(confirmBtn);
+    await waitFor(() => expect(api.deleteProject).toHaveBeenCalledWith("proj-1", "Lifecycle Demo"));
     expect(await screen.findByRole("alert")).toHaveTextContent(/Archive the project instead/i);
     expect(screen.getByRole("heading", { level: 1, name: "Lifecycle Demo" })).toBeInTheDocument();
   });

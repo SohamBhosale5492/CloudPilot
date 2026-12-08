@@ -8,6 +8,25 @@ import { hasOrganizationPermission, type OrganizationPermission } from "../organ
 import { lockActiveMember, withSerializationRetry } from "../remediation/postgres-lock-helpers.js";
 import { parseGitHubRepositoryReference } from "./github-repository-api.js";
 
+export interface ProjectDeletionSummary {
+  projectId: string;
+  projectName: string;
+  canDelete: boolean;
+  blockedReason: string | null;
+  blockedCode: string | null;
+  counts: {
+    scans: number;
+    findings: number;
+    remediations: number;
+    remediationExecutions: number;
+    repositoryBindings: number;
+    discoverySnapshots: number;
+    runtimeSetups: number;
+    runtimeConnectors: number;
+    adoptions: number;
+  };
+}
+
 export class ResourceLifecycleError extends Error {
   constructor(
     readonly statusCode: number,
@@ -480,11 +499,101 @@ export class PrismaResourceLifecycleService {
     );
   }
 
+  private async collectDeletionState(tx: Prisma.TransactionClient, tenantId: string, projectId: string) {
+    const [activeScan, activeRemediation, activeConnectorRows, countRows] = await Promise.all([
+      this.hasActiveScan(tx, tenantId, projectId),
+      this.hasActiveRemediationExecution(tx, tenantId, projectId),
+      tx.$queryRaw<Array<{ id: string }>>`
+        SELECT id FROM runtime_connector_jobs
+        WHERE tenant_id = ${tenantId}
+          AND project_id = ${projectId}
+          AND status IN ('queued', 'leased', 'running')
+        LIMIT 1
+      `,
+      tx.$queryRaw<Array<{
+        scans: bigint | number;
+        findings: bigint | number;
+        remediations: bigint | number;
+        remediation_executions: bigint | number;
+        remediation_execution_events: bigint | number;
+        repository_bindings: bigint | number;
+        discovery_snapshots: bigint | number;
+        runtime_setups: bigint | number;
+        runtime_connectors: bigint | number;
+        adoptions: bigint | number;
+      }>>`
+        SELECT
+          (SELECT COUNT(*) FROM scans WHERE tenant_id = ${tenantId} AND project_id = ${projectId}) AS scans,
+          (SELECT COUNT(*) FROM findings WHERE tenant_id = ${tenantId} AND project_id = ${projectId}) AS findings,
+          (SELECT COUNT(*) FROM remediations WHERE tenant_id = ${tenantId} AND project_id = ${projectId}) AS remediations,
+          (SELECT COUNT(*) FROM remediation_executions WHERE tenant_id = ${tenantId} AND project_id = ${projectId}) AS remediation_executions,
+          (SELECT COUNT(*) FROM remediation_execution_events WHERE tenant_id = ${tenantId} AND project_id = ${projectId}) AS remediation_execution_events,
+          (SELECT COUNT(*) FROM project_github_repositories WHERE tenant_id = ${tenantId} AND project_id = ${projectId}) AS repository_bindings,
+          (SELECT COUNT(*) FROM project_discovery_snapshots WHERE tenant_id = ${tenantId} AND project_id = ${projectId}) AS discovery_snapshots,
+          (SELECT COUNT(*) FROM project_runtime_setups WHERE tenant_id = ${tenantId} AND project_id = ${projectId}) AS runtime_setups,
+          (SELECT COUNT(*) FROM runtime_connectors WHERE tenant_id = ${tenantId} AND project_id = ${projectId}) AS runtime_connectors,
+          (SELECT COUNT(*) FROM project_organization_adoptions WHERE tenant_id = ${tenantId} AND project_id = ${projectId}) AS adoptions
+      `
+    ]);
+    const raw = countRows[0];
+    const counts = {
+      scans: Number(raw?.scans ?? 0),
+      findings: Number(raw?.findings ?? 0),
+      remediations: Number(raw?.remediations ?? 0),
+      remediationExecutions: Number(raw?.remediation_executions ?? 0),
+      repositoryBindings: Number(raw?.repository_bindings ?? 0),
+      discoverySnapshots: Number(raw?.discovery_snapshots ?? 0),
+      runtimeSetups: Number(raw?.runtime_setups ?? 0),
+      runtimeConnectors: Number(raw?.runtime_connectors ?? 0),
+      adoptions: Number(raw?.adoptions ?? 0)
+    };
+    const hasExecutionEvents = Number(raw?.remediation_execution_events ?? 0) > 0;
+    let blockedCode: string | null = null;
+    let blockedReason: string | null = null;
+    if (activeScan) {
+      blockedCode = "active_scan";
+      blockedReason = "Cannot delete project while a scan is pending or running.";
+    } else if (activeRemediation) {
+      blockedCode = "active_remediation";
+      blockedReason = "Cannot delete project while a remediation is queued, executing, or awaiting reconciliation.";
+    } else if (activeConnectorRows.length > 0) {
+      blockedCode = "active_connector_job";
+      blockedReason = "Cannot delete project while a runtime connector job is active.";
+    }
+    return { counts, blockedCode, blockedReason, canDelete: blockedCode === null };
+  }
+
+  async getProjectDeletionSummary(input: {
+    tenantId: string;
+    projectId: string;
+    actorSubject: string;
+    actorIssuer?: string;
+  }): Promise<ProjectDeletionSummary> {
+    const preResolvedIdentityUserId = await this.resolveCallerIdentity(input.actorSubject, input.projectId, input.tenantId, input.actorIssuer);
+    return withSerializationRetry(() =>
+      this.prisma.$transaction(async (tx) => {
+        const { project } = await this.lockAndAuthorizeProject(
+          tx, input.tenantId, input.projectId, preResolvedIdentityUserId, input.actorSubject, "project:delete"
+        );
+        const state = await this.collectDeletionState(tx, input.tenantId, input.projectId);
+        return {
+          projectId: project.id,
+          projectName: project.name,
+          canDelete: state.canDelete,
+          blockedReason: state.blockedReason,
+          blockedCode: state.blockedCode,
+          counts: state.counts
+        };
+      }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable })
+    );
+  }
+
   async deleteProject(input: {
     tenantId: string;
     projectId: string;
     actorSubject: string;
     actorIssuer?: string;
+    confirmProjectName: string;
   }): Promise<{ deletedProjectId: string }> {
     const preResolvedIdentityUserId = await this.resolveCallerIdentity(input.actorSubject, input.projectId, input.tenantId, input.actorIssuer);
     return withSerializationRetry(() =>
@@ -492,52 +601,28 @@ export class PrismaResourceLifecycleService {
         const { project, identityUserId } = await this.lockAndAuthorizeProject(
           tx, input.tenantId, input.projectId, preResolvedIdentityUserId, input.actorSubject, "project:delete"
         );
-        if (await this.hasActiveScan(tx, input.tenantId, input.projectId)) {
-          throw new ResourceLifecycleError(409, "Cannot delete project while a scan is pending or running.");
-        }
-        if (await this.hasActiveRemediationExecution(tx, input.tenantId, input.projectId)) {
-          throw new ResourceLifecycleError(409, "Cannot delete project while a remediation is queued, executing, or awaiting reconciliation.");
+        if (!input.confirmProjectName || input.confirmProjectName !== project.name) {
+          throw new ResourceLifecycleError(400, "Confirmation project name does not match this project.");
         }
 
-        const protectedEvidence = await tx.$queryRaw<Array<{ protected_evidence: boolean }>>`
-          SELECT (
-            ${project.organization_id !== null}
-            OR EXISTS (SELECT 1 FROM project_organization_adoptions WHERE tenant_id = ${input.tenantId} AND project_id = ${input.projectId})
-            OR EXISTS (SELECT 1 FROM project_github_repositories WHERE tenant_id = ${input.tenantId} AND project_id = ${input.projectId})
-            OR EXISTS (SELECT 1 FROM remediation_executions WHERE tenant_id = ${input.tenantId} AND project_id = ${input.projectId})
-            OR EXISTS (SELECT 1 FROM remediations WHERE tenant_id = ${input.tenantId} AND project_id = ${input.projectId})
-            OR EXISTS (SELECT 1 FROM audit_events WHERE tenant_id = ${input.tenantId} AND project_id = ${input.projectId} AND organization_id IS NOT NULL)
-          ) AS protected_evidence
-        `;
-        if (protectedEvidence[0]?.protected_evidence) {
+        const state = await this.collectDeletionState(tx, input.tenantId, input.projectId);
+        if (!state.canDelete && state.blockedReason) {
           throw new ResourceLifecycleError(
             409,
-            "This project cannot be permanently deleted because it has organization governance, repository binding, or remediation audit evidence that must be preserved. Archive the project instead.",
-            { code: "archive_required" }
+            state.blockedReason,
+            state.blockedCode ? { code: state.blockedCode } : undefined
           );
         }
 
-        const deleted = await tx.$executeRaw`
-          DELETE FROM projects
-          WHERE id = ${input.projectId} AND tenant_id = ${input.tenantId}
+        await tx.$queryRaw<Array<{ result: unknown }>>`
+          SELECT public.cloudpilot_purge_project(
+            ${input.tenantId},
+            ${input.projectId},
+            ${identityUserId}::uuid,
+            ${input.actorSubject},
+            ${input.confirmProjectName}
+          ) AS result
         `;
-        if (deleted !== 1) {
-          throw new ResourceLifecycleError(404, "Project not found.");
-        }
-
-        await tx.auditEvent.create({
-          data: {
-            tenantId: input.tenantId,
-            organizationId: null,
-            projectId: null,
-            actorId: input.actorSubject,
-            actorIdentityUserId: identityUserId,
-            action: "PROJECT_DELETED",
-            resourceType: "project",
-            resourceId: project.id,
-            metadataJson: { deletedProjectId: project.id, name: project.name }
-          }
-        });
         return { deletedProjectId: project.id };
       }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable })
     );
@@ -714,7 +799,7 @@ export class ResourceLifecycleApiRoutes implements AuthenticatedRouteExtension {
       return true;
     }
 
-    const projectActionMatch = context.pathname.match(/^\/api\/v1\/projects\/([^/]+)(?:\/(archive|restore))?$/);
+    const projectActionMatch = context.pathname.match(/^\/api\/v1\/projects\/([^/]+)(?:\/(archive|restore|deletion-summary))?$/);
     if (!projectActionMatch) return false;
 
     const projectId = decodeSegment(projectActionMatch[1]);
@@ -774,14 +859,62 @@ export class ResourceLifecycleApiRoutes implements AuthenticatedRouteExtension {
       return true;
     }
 
+    if (action === "deletion-summary" && context.method === "GET") {
+      if (!this.requireJwtPermission(context, "project:delete")) return true;
+      try {
+        const summary = await this.service.getProjectDeletionSummary({
+          tenantId: context.identity.tenantId,
+          projectId,
+          actorSubject: context.identity.userId,
+          ...(context.identity.issuer ? { actorIssuer: context.identity.issuer } : {})
+        });
+        context.sendJson(200, { summary });
+      } catch (error) {
+        if (error instanceof ResourceLifecycleError) {
+          context.sendJson(error.statusCode, { error: error.message, ...(error.details ?? {}) });
+          return true;
+        }
+        throw error;
+      }
+      return true;
+    }
+
     if (!action && context.method === "DELETE") {
       if (!this.requireJwtPermission(context, "project:delete")) return true;
+      let confirmProjectName = "";
+      try {
+        const body = await context.parseJsonBody();
+        if (body !== null && body !== undefined) {
+          if (typeof body !== "object" || Array.isArray(body)) {
+            context.sendJson(400, { error: "Request body must be a JSON object." });
+            return true;
+          }
+          const rawName = (body as Record<string, unknown>).confirmProjectName;
+          if (rawName !== undefined && typeof rawName !== "string") {
+            context.sendJson(400, { error: "confirmProjectName must be a string." });
+            return true;
+          }
+          confirmProjectName = typeof rawName === "string" ? rawName : "";
+        }
+      } catch {
+        context.sendJson(400, { error: "Confirmation project name is required." });
+        return true;
+      }
+      if (!confirmProjectName) {
+        const queryName = context.url.searchParams.get("confirmProjectName");
+        if (typeof queryName === "string") confirmProjectName = queryName;
+      }
+      if (!confirmProjectName) {
+        context.sendJson(400, { error: "Confirmation project name is required." });
+        return true;
+      }
       try {
         const result = await this.service.deleteProject({
           tenantId: context.identity.tenantId,
           projectId,
           actorSubject: context.identity.userId,
-          ...(context.identity.issuer ? { actorIssuer: context.identity.issuer } : {})
+          ...(context.identity.issuer ? { actorIssuer: context.identity.issuer } : {}),
+          confirmProjectName
         });
         context.sendJson(200, { success: true, ...result });
       } catch (error) {

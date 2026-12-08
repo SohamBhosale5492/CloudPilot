@@ -155,6 +155,7 @@ GRANT EXECUTE ON FUNCTION public.cloudpilot_github_record_webhook_delivery(uuid,
 GRANT EXECUTE ON FUNCTION public.cloudpilot_github_finalize_webhook_delivery(text, text, text) TO cloudpilot_runtime;
 GRANT EXECUTE ON FUNCTION public.cloudpilot_github_sync_installation_status(bigint, text, text, text, jsonb) TO cloudpilot_runtime;
 GRANT EXECUTE ON FUNCTION public.cloudpilot_github_revoke_installation_repositories(bigint, bigint[], text, jsonb) TO cloudpilot_runtime;
+GRANT EXECUTE ON FUNCTION public.cloudpilot_purge_project(text, text, uuid, text, text) TO cloudpilot_runtime;
 
 -- Apply future-object defaults only to objects created by the deployment role.
 ALTER DEFAULT PRIVILEGES FOR ROLE cloudpilot_migrator IN SCHEMA public

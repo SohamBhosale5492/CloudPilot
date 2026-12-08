@@ -19,6 +19,8 @@ const TRIGGER_NAME = "trg_remediations_execution_artifact_immutable";
 const FUNCTION_NAME = "prevent_remediation_execution_artifact_replacement";
 const EXPECTED_TRIGGER_TYPE = 27; // BEFORE + FOR EACH ROW + UPDATE + DELETE.
 const EXPECTED_FUNCTION_BODY = "beginiftg_opnotin('update','delete')thenraiseexception'unsupportedremediationexecutionartifactoperation';endif;iftg_op='delete'thenifold.execution_artifactisnotnullthenraiseexception'remediationexecutionartifactisimmutable';endif;returnold;endif;iftg_op='update'andold.execution_artifactisnotnulland(new.execution_artifactisdistinctfromold.execution_artifactornew.execution_artifact_hashisdistinctfromold.execution_artifact_hash)thenraiseexception'remediationexecutionartifactisimmutable';endif;returnnew;end;";
+const EXPECTED_PURGE_AWARE_FUNCTION_BODY = "beginiftg_opnotin('update','delete')thenraiseexception'unsupportedremediationexecutionartifactoperation';endif;iftg_op='delete'thenifold.execution_artifactisnotnullthenifcurrent_setting('cloudpilot.project_purge_active',true)='on'andcurrent_setting('cloudpilot.project_purge_project_id',true)=old.project_idandcurrent_setting('cloudpilot.project_purge_tenant_id',true)=old.tenant_idthenreturnold;endif;raiseexception'remediationexecutionartifactisimmutable';endif;returnold;endif;iftg_op='update'andold.execution_artifactisnotnulland(new.execution_artifactisdistinctfromold.execution_artifactornew.execution_artifact_hashisdistinctfromold.execution_artifact_hash)thenraiseexception'remediationexecutionartifactisimmutable';endif;returnnew;end;";
+const ALLOWED_FUNCTION_BODIES = new Set([EXPECTED_FUNCTION_BODY, EXPECTED_PURGE_AWARE_FUNCTION_BODY]);
 
 function normalizedFunctionBody(definition: string): string | null {
   const body = definition.match(/\bAS\s+(\$[A-Za-z_0-9]*\$)([\s\S]*?)\1/i)?.[2];
@@ -40,13 +42,14 @@ export function assertExecutionArtifactImmutabilityTrigger(rows: readonly Execut
   const definition = row.trigger_definition?.replaceAll('"', "").toLowerCase().replace(/\s+/g, "");
   const hasExpectedAttachment = !!definition && /before(?:updateordelete|deleteorupdate)on(?:public\.)?remediationsforeachrow/.test(definition);
   const hasExpectedFunction = !!definition && new RegExp(`executefunction(?:public\\.)?${FUNCTION_NAME}\\(\\)`).test(definition);
+  const normalizedBody = row.function_definition ? normalizedFunctionBody(row.function_definition) : null;
   if ((row.enabled !== "O" && row.enabled !== "A") ||
       row.trigger_type !== EXPECTED_TRIGGER_TYPE || row.is_internal !== false ||
       row.function_schema !== "public" || row.function_name !== FUNCTION_NAME ||
       row.function_language !== "plpgsql" || row.security_definer !== false ||
       row.trigger_when !== null || row.is_constraint_trigger !== false ||
-      !hasExpectedAttachment || !hasExpectedFunction || !row.function_definition ||
-      normalizedFunctionBody(row.function_definition) !== EXPECTED_FUNCTION_BODY) {
+      !hasExpectedAttachment || !hasExpectedFunction || !normalizedBody ||
+      !ALLOWED_FUNCTION_BODIES.has(normalizedBody)) {
     throw new Error("Required remediation artifact immutability trigger is missing or invalid.");
   }
 }

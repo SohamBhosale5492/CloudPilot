@@ -17,7 +17,7 @@ import { StatusBadge } from "../components/StatusBadge";
 import { useCursorPage } from "../hooks/useCursorPage";
 import { DataTable, PageHeading } from "../layouts/AppShell";
 import { formatDate } from "../utils/format";
-import type { Project, Scan } from "../types/api";
+import type { Project, ProjectDeletionSummary, Scan } from "../types/api";
 
 function hasConfiguredRequirements(expectedModel: unknown): boolean {
   return Boolean(
@@ -56,6 +56,10 @@ export function ProjectDetailPage() {
   const [editError, setEditError] = useState<string | null>(null);
 
   const [showDeleteDialog, setShowDeleteDialog] = useState(false);
+  const [deleteConfirmName, setDeleteConfirmName] = useState("");
+  const [deletionSummary, setDeletionSummary] = useState<ProjectDeletionSummary | null>(null);
+  const [loadingDeletionSummary, setLoadingDeletionSummary] = useState(false);
+  const [deletionSummaryError, setDeletionSummaryError] = useState<string | null>(null);
   const [lifecycleBusy, setLifecycleBusy] = useState<"archive" | "restore" | "delete" | null>(null);
   const [lifecycleError, setLifecycleError] = useState<string | null>(null);
   const [lifecycleNotice, setLifecycleNotice] = useState<string | null>(null);
@@ -163,13 +167,27 @@ export function ProjectDetailPage() {
     }
   }
 
+  function openDeleteDialog() {
+    setLifecycleError(null);
+    setDeleteConfirmName("");
+    setDeletionSummary(null);
+    setDeletionSummaryError(null);
+    setShowDeleteDialog(true);
+    if (typeof api.getProjectDeletionSummary !== "function") return;
+    setLoadingDeletionSummary(true);
+    void api.getProjectDeletionSummary(projectId)
+      .then((summary) => setDeletionSummary(summary))
+      .catch((error: unknown) => setDeletionSummaryError(getErrorMessage(error)))
+      .finally(() => setLoadingDeletionSummary(false));
+  }
+
   async function confirmDeleteProject() {
-    if (lifecycleBusy) return;
+    if (lifecycleBusy || !project || deleteConfirmName !== project.name) return;
     setLifecycleBusy("delete");
     setLifecycleError(null);
     setLifecycleNotice(null);
     try {
-      await api.deleteProject(projectId);
+      await api.deleteProject(projectId, deleteConfirmName);
       navigate("/projects", { replace: true });
     } catch (error) {
       setLifecycleError(getErrorMessage(error));
@@ -260,7 +278,7 @@ export function ProjectDetailPage() {
           </button>
         )}
         {canDelete && (
-          <button className="btn btn-outline-danger" type="button" onClick={() => { setLifecycleError(null); setShowDeleteDialog(true); }} disabled={lifecycleBusy !== null}>
+          <button className="btn btn-outline-danger" type="button" onClick={() => openDeleteDialog()} disabled={lifecycleBusy !== null}>
             Delete project
           </button>
         )}
@@ -290,16 +308,54 @@ export function ProjectDetailPage() {
 
     {showDeleteDialog && (
       <section className="surface-panel border border-danger mb-3" role="dialog" aria-modal="false" aria-labelledby="delete-project-dialog-title">
-        <h2 id="delete-project-dialog-title" className="text-danger">Confirm project deletion</h2>
+        <h2 id="delete-project-dialog-title" className="text-danger">Confirm permanent project deletion</h2>
         <p className="mb-2">
-          Permanently deleting <strong>{project.name}</strong> removes the project and any unreferenced historical scans and findings. This action cannot be undone.
+          Permanently deleting <strong>{project.name}</strong> removes the project and its associated CloudPilot records from the database. This action cannot be undone.
         </p>
+        {loadingDeletionSummary && <p className="small text-muted mb-2">Loading associated data summary…</p>}
+        {deletionSummaryError && <div className="alert alert-warning py-2 small mb-2">{deletionSummaryError}</div>}
+        {deletionSummary && (
+          <div className="mb-3">
+            <div className="small fw-semibold mb-1">Associated data that will be removed:</div>
+            <ul className="small text-muted mb-2">
+              <li>Scans: {deletionSummary.counts.scans} · Findings: {deletionSummary.counts.findings}</li>
+              <li>Remediation proposals: {deletionSummary.counts.remediations} · Remediation executions: {deletionSummary.counts.remediationExecutions}</li>
+              <li>Repository bindings: {deletionSummary.counts.repositoryBindings} · Discovery snapshots: {deletionSummary.counts.discoverySnapshots}</li>
+              <li>Runtime setups: {deletionSummary.counts.runtimeSetups} · Runtime connectors: {deletionSummary.counts.runtimeConnectors} · Organization adoptions: {deletionSummary.counts.adoptions}</li>
+            </ul>
+            {!deletionSummary.canDelete && deletionSummary.blockedReason && (
+              <div className="alert alert-warning py-2 small mb-2" role="alert">{deletionSummary.blockedReason}</div>
+            )}
+          </div>
+        )}
         <ul className="small text-muted mb-3">
-          <li>Deletion is automatically blocked while any scan or remediation execution is active or awaiting reconciliation.</li>
-          <li>Projects with organization adoption, GitHub repository bindings, or remediation execution/audit evidence cannot be permanently deleted; use <strong>Archive project</strong> to retire them safely while preserving audit evidence.</li>
+          <li>Shared organizations, GitHub App installations, credentials, other projects, and external GitHub repositories, branches, pull requests, or customer containers are <strong>never</strong> deleted.</li>
+          <li>Minimal deletion audit metadata (<code>PROJECT_DELETED</code>) is retained for accountability.</li>
         </ul>
+        <div className="mb-3">
+          <label className="form-label small fw-semibold" htmlFor="confirm-delete-project-name">
+            Type <code>{project.name}</code> to confirm permanent deletion
+          </label>
+          <input
+            id="confirm-delete-project-name"
+            className="form-control form-control-sm"
+            value={deleteConfirmName}
+            disabled={lifecycleBusy !== null || (deletionSummary !== null && !deletionSummary.canDelete)}
+            placeholder={project.name}
+            onChange={(event) => setDeleteConfirmName(event.target.value)}
+          />
+        </div>
         <div className="d-flex flex-wrap gap-2">
-          <button className="btn btn-danger" type="button" disabled={lifecycleBusy !== null} onClick={() => void confirmDeleteProject()}>
+          <button
+            className="btn btn-danger"
+            type="button"
+            disabled={
+              lifecycleBusy !== null ||
+              deleteConfirmName !== project.name ||
+              (deletionSummary !== null && !deletionSummary.canDelete)
+            }
+            onClick={() => void confirmDeleteProject()}
+          >
             {lifecycleBusy === "delete" ? "Deleting…" : "Confirm permanent delete"}
           </button>
           {canUpdate && !isArchived && (

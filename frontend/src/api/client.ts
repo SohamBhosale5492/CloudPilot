@@ -10,6 +10,7 @@ import type {
   HealthResponse,
   Page,
   Project,
+  ProjectDeletionSummary,
   ProjectTargetConfig,
   Remediation,
   RemediationProposal,
@@ -187,8 +188,14 @@ export class CloudPilotApi {
   async restoreProject(projectId: string): Promise<{ project: Project; replayed: boolean }> {
     return (await this.client.post<{ project: Project; replayed: boolean }>(`/api/v1/projects/${encodeURIComponent(projectId)}/restore`, {})).data;
   }
-  async deleteProject(projectId: string): Promise<void> {
-    await this.client.delete(`/api/v1/projects/${encodeURIComponent(projectId)}`);
+  async getProjectDeletionSummary(projectId: string): Promise<ProjectDeletionSummary> {
+    return (await this.client.get<{ summary: ProjectDeletionSummary }>(`/api/v1/projects/${encodeURIComponent(projectId)}/deletion-summary`)).data.summary;
+  }
+  async deleteProject(projectId: string, confirmProjectName?: string): Promise<void> {
+    await this.client.delete(
+      `/api/v1/projects/${encodeURIComponent(projectId)}`,
+      confirmProjectName !== undefined ? { data: { confirmProjectName } } : undefined
+    );
   }
   async discoverProjectArchitecture(projectId: string, files: Array<{ path: string; content: string }>): Promise<ArchitectureDiscoveryResult> {
     return (await this.client.post<ArchitectureDiscoveryResult>(

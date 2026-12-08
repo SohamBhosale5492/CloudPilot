@@ -52,6 +52,25 @@ export interface ProjectTargetConfig {
 }
 
 export type ScanStatus = "pending" | "running" | "completed" | "failed";
+export interface ProjectDeletionSummary {
+  projectId: string;
+  projectName: string;
+  canDelete: boolean;
+  blockedReason: string | null;
+  blockedCode: string | null;
+  counts: {
+    scans: number;
+    findings: number;
+    remediations: number;
+    remediationExecutions: number;
+    repositoryBindings: number;
+    discoverySnapshots: number;
+    runtimeSetups: number;
+    runtimeConnectors: number;
+    adoptions: number;
+  };
+}
+
 export interface Scan {
   id: string;
   tenantId: string;

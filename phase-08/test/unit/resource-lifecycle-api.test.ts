@@ -157,6 +157,39 @@ function createLifecyclePrisma(initial?: Partial<MockLifecycleState>) {
     $executeRaw: async (strings: TemplateStringsArray, ...interpolations: unknown[]) => {
       const q = Prisma.sql(strings, ...(interpolations as Prisma.Sql[]));
       const sql = q.sql.replace(/\s+/g, " ").trim();
+      if (sql.startsWith("DELETE FROM runtime_connector_jobs") ||
+          sql.startsWith("DELETE FROM runtime_connectors") ||
+          sql.startsWith("DELETE FROM project_runtime_setups") ||
+          sql.startsWith("DELETE FROM project_discovery_snapshots") ||
+          sql.startsWith("DELETE FROM project_github_repositories") ||
+          sql.startsWith("DELETE FROM audit_events") ||
+          sql.startsWith("DELETE FROM organization_audit_events") ||
+          sql.startsWith("DELETE FROM project_organization_adoptions")) {
+        const [tenantId, projectId] = q.values as [string, string];
+        if (sql.startsWith("DELETE FROM project_github_repositories")) state.hasBinding = false;
+        if (sql.startsWith("DELETE FROM project_organization_adoptions")) state.hasAdoption = false;
+        if (sql.startsWith("DELETE FROM audit_events")) state.auditEvents = state.auditEvents.filter((a) => !(a.tenantId === tenantId && a.projectId === projectId));
+        if (sql.startsWith("DELETE FROM organization_audit_events")) state.orgAuditEvents = state.orgAuditEvents.filter((a) => !(a.tenantId === tenantId && a.projectId === projectId));
+        return 1;
+      }
+      if (sql.startsWith("DELETE FROM remediations")) {
+        const [tenantId, projectId] = q.values as [string, string];
+        const before = state.remediations.length;
+        state.remediations = state.remediations.filter((r) => !(r.tenant_id === tenantId && r.project_id === projectId));
+        return before - state.remediations.length;
+      }
+      if (sql.startsWith("DELETE FROM findings")) {
+        const [tenantId, projectId] = q.values as [string, string];
+        const before = state.findings.length;
+        state.findings = state.findings.filter((f) => !(f.tenant_id === tenantId && f.project_id === projectId));
+        return before - state.findings.length;
+      }
+      if (sql.startsWith("DELETE FROM scans WHERE tenant_id =")) {
+        const [tenantId, projectId] = q.values as [string, string];
+        const before = state.scans.length;
+        state.scans = state.scans.filter((s) => !(s.tenant_id === tenantId && s.project_id === projectId));
+        return before - state.scans.length;
+      }
       if (sql.startsWith("DELETE FROM projects")) {
         const [id, tenantId] = q.values as [string, string];
         const before = state.projects.length;
@@ -248,16 +281,46 @@ function createLifecyclePrisma(initial?: Partial<MockLifecycleState>) {
         target.updated_at = new Date();
         return [target];
       }
-      if (sql.includes("AS protected_evidence")) {
-        const [orgNotNull, tenantId, projectId] = vals as [boolean, string, string];
-        const protectedEvidence = Boolean(
-          orgNotNull ||
-          state.hasAdoption ||
-          state.hasBinding ||
-          state.executions.some((e) => e.tenant_id === tenantId && e.project_id === projectId) ||
-          state.remediations.some((r) => r.tenant_id === tenantId && r.project_id === projectId)
-        );
-        return [{ protected_evidence: protectedEvidence }];
+      if (sql.includes("FROM runtime_connector_jobs")) {
+        return [];
+      }
+      if (sql.includes("public.cloudpilot_purge_project")) {
+        const [tenantId, projectId, actorUserId, actorSubject, confirmProjectName] = vals as [string, string, string, string, string];
+        const projIndex = state.projects.findIndex((p) => p.tenant_id === tenantId && p.id === projectId);
+        if (projIndex < 0) {
+          throw new Error("project not found");
+        }
+        const proj = state.projects[projIndex]!;
+        if (proj.name !== confirmProjectName) {
+          throw new Error("confirmation project name does not match");
+        }
+        state.scans = state.scans.filter((s) => !(s.tenant_id === tenantId && s.project_id === projectId));
+        state.findings = state.findings.filter((f) => !(f.tenant_id === tenantId && f.project_id === projectId));
+        state.remediations = state.remediations.filter((r) => !(r.tenant_id === tenantId && r.project_id === projectId));
+        state.executions = state.executions.filter((e) => !(e.tenant_id === tenantId && e.project_id === projectId));
+        state.hasBinding = false;
+        state.hasAdoption = false;
+        state.projects.splice(projIndex, 1);
+        state.auditEvents.push({ tenant_id: tenantId, project_id: null, action: "PROJECT_DELETED", actor: actorSubject });
+        if (proj.organization_id) {
+          state.orgAuditEvents.push({ tenant_id: tenantId, organization_id: proj.organization_id, project_id: null, action: "PROJECT_DELETED", actor_identity_user_id: actorUserId });
+        }
+        return [{ result: { deletedProjectId: projectId, projectName: proj.name } }];
+      }
+      if (sql.includes("AS remediation_executions")) {
+        const [tenantId, projectId] = vals as [string, string];
+        return [{
+          scans: BigInt(state.scans.filter((s) => s.tenant_id === tenantId && s.project_id === projectId).length),
+          findings: BigInt(state.findings.filter((f) => f.tenant_id === tenantId && f.project_id === projectId).length),
+          remediations: BigInt(state.remediations.filter((r) => r.tenant_id === tenantId && r.project_id === projectId).length),
+          remediation_executions: BigInt(state.executions.filter((e) => e.tenant_id === tenantId && e.project_id === projectId).length),
+          remediation_execution_events: BigInt(0),
+          repository_bindings: BigInt(state.hasBinding ? 1 : 0),
+          discovery_snapshots: BigInt(0),
+          runtime_setups: BigInt(0),
+          runtime_connectors: BigInt(0),
+          adoptions: BigInt(state.hasAdoption ? 1 : 0)
+        }];
       }
       if (sql.startsWith("SELECT id, status, lease_token, record_origin")) {
         const [scanId, tenantId, projectId] = vals as [string, string, string];
@@ -368,24 +431,85 @@ test("project archive blocks active scans/remediations, cancels pending proposal
   assert.equal(restored.response().payload.project.archivedAt, null);
 });
 
-test("workspace isolation blocks unadopted projects, scopes project name uniqueness per org, and blocks governed delete with archive_required", async () => {
+test("workspace isolation blocks unadopted projects, scopes project name uniqueness per org, and enforces deletion summary & retention rules", async () => {
   const OTHER_ORG_ID = "88888888-8888-4888-8888-888888888888";
   const OTHER_ORG_PROJECT_ID = "99999999-9999-4999-8999-999999999999";
   const OTHER_SAME_ORG_PROJECT_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 
-  const governed = createLifecyclePrisma({ hasBinding: true });
-  const blocked = makeRouteContext({ method: "DELETE", path: `/api/v1/projects/${PROJECT_ID}` });
-  await governed.routes.handle(blocked.context);
-  assert.equal(blocked.response().statusCode, 409);
-  assert.equal(blocked.response().payload.code, "archive_required");
-  assert.equal(governed.state.projects.length, 1);
+  // Governed project with binding, adoption, historical scans/findings, and non-executed remediations can be deleted cleanly
+  const deletable = createLifecyclePrisma({
+    hasBinding: true,
+    hasAdoption: true,
+    scans: [{ id: "scan-1", tenant_id: TENANT, project_id: PROJECT_ID, status: "completed", lease_token: null, record_origin: "execution", source_scan_id: null }],
+    findings: [{ id: FINDING_ID, tenant_id: TENANT, project_id: PROJECT_ID, scan_id: "scan-1" }],
+    remediations: [{ id: "rem-cancelled", tenant_id: TENANT, organization_id: ORG_ID, project_id: PROJECT_ID, scan_id: "scan-1", finding_id: FINDING_ID, status: "cancelled", approval_state: "invalidated", lease_token: null, plan_hash: "a".repeat(64) }]
+  });
+  const summaryReq = makeRouteContext({ method: "GET", path: `/api/v1/projects/${PROJECT_ID}/deletion-summary` });
+  await deletable.routes.handle(summaryReq.context);
+  assert.equal(summaryReq.response().statusCode, 200);
+  assert.equal(summaryReq.response().payload.summary.canDelete, true);
+  assert.equal(summaryReq.response().payload.summary.counts.scans, 1);
+  assert.equal(summaryReq.response().payload.summary.counts.repositoryBindings, 1);
 
-  // Organization-owned projects without explicit bindings still enforce archive_required (org governance evidence).
-  const orgGoverned = createLifecyclePrisma();
-  const orgBlocked = makeRouteContext({ method: "DELETE", path: `/api/v1/projects/${PROJECT_ID}` });
-  await orgGoverned.routes.handle(orgBlocked.context);
-  assert.equal(orgBlocked.response().statusCode, 409);
-  assert.equal(orgBlocked.response().payload.code, "archive_required");
+  const missingName = makeRouteContext({ method: "DELETE", path: `/api/v1/projects/${PROJECT_ID}` });
+  await deletable.routes.handle(missingName.context);
+  assert.equal(missingName.response().statusCode, 400);
+
+  const wrongName = makeRouteContext({ method: "DELETE", path: `/api/v1/projects/${PROJECT_ID}`, body: { confirmProjectName: "Wrong" } });
+  await deletable.routes.handle(wrongName.context);
+  assert.equal(wrongName.response().statusCode, 400);
+
+  const deletedOk = makeRouteContext({ method: "DELETE", path: `/api/v1/projects/${PROJECT_ID}`, body: { confirmProjectName: "Disposable Project" } });
+  await deletable.routes.handle(deletedOk.context);
+  assert.equal(deletedOk.response().statusCode, 200);
+  assert.equal(deletable.state.projects.length, 0);
+  assert.equal(deletable.state.scans.length, 0);
+  assert.equal(deletable.state.findings.length, 0);
+  assert.equal(deletable.state.remediations.length, 0);
+  assert.equal(deletable.state.auditEvents.at(-1)?.action, "PROJECT_DELETED");
+  assert.equal(deletable.state.orgAuditEvents.at(-1)?.action, "PROJECT_DELETED");
+
+  // Inactive projects with completed historical remediation_executions can be permanently purged
+  const executed = createLifecyclePrisma({
+    hasBinding: true,
+    executions: [{ id: "exec-1", remediation_id: "rem-1", tenant_id: TENANT, project_id: PROJECT_ID, status: "completed", lease_token_hash: null, recovery_lease_hash: null, reconciliation_lease_hash: null, retry_eligible_at: null }]
+  });
+  const execSummary = makeRouteContext({ method: "GET", path: `/api/v1/projects/${PROJECT_ID}/deletion-summary` });
+  await executed.routes.handle(execSummary.context);
+  assert.equal(execSummary.response().statusCode, 200);
+  assert.equal(execSummary.response().payload.summary.canDelete, true);
+  assert.equal(execSummary.response().payload.summary.counts.remediationExecutions, 1);
+
+  const purgedExec = makeRouteContext({ method: "DELETE", path: `/api/v1/projects/${PROJECT_ID}`, body: { confirmProjectName: "Disposable Project" } });
+  await executed.routes.handle(purgedExec.context);
+  assert.equal(purgedExec.response().statusCode, 200);
+  assert.equal(executed.state.projects.length, 0);
+  assert.equal(executed.state.executions.length, 0);
+
+  // Active remediation execution blocks deletion
+  const activeExecProj = createLifecyclePrisma({
+    remediations: [{ id: "rem-1", tenant_id: TENANT, organization_id: ORG_ID, project_id: PROJECT_ID, scan_id: "scan-1", finding_id: FINDING_ID, status: "running", approval_state: "approved", lease_token: null, plan_hash: "a".repeat(64) }],
+    executions: [{ id: "exec-run", remediation_id: "rem-1", tenant_id: TENANT, project_id: PROJECT_ID, status: "execution_started", lease_token_hash: null, recovery_lease_hash: null, reconciliation_lease_hash: null, retry_eligible_at: null }]
+  });
+  const blockedActiveExec = makeRouteContext({ method: "DELETE", path: `/api/v1/projects/${PROJECT_ID}`, body: { confirmProjectName: "Disposable Project" } });
+  await activeExecProj.routes.handle(blockedActiveExec.context);
+  assert.equal(blockedActiveExec.response().statusCode, 409);
+  assert.equal(blockedActiveExec.response().payload.code, "active_remediation");
+  assert.equal(activeExecProj.state.projects.length, 1);
+
+  // Active scan blocks deletion
+  const activeScanProj = createLifecyclePrisma({
+    scans: [{ id: "scan-run", tenant_id: TENANT, project_id: PROJECT_ID, status: "running", lease_token: null, record_origin: "execution", source_scan_id: null }]
+  });
+  const blockedScan = makeRouteContext({ method: "DELETE", path: `/api/v1/projects/${PROJECT_ID}`, body: { confirmProjectName: "Disposable Project" } });
+  await activeScanProj.routes.handle(blockedScan.context);
+  assert.equal(blockedScan.response().statusCode, 409);
+  assert.equal(blockedScan.response().payload.code, "active_scan");
+
+  // Viewer cannot delete
+  const viewerAttempt = makeRouteContext({ method: "DELETE", path: `/api/v1/projects/${PROJECT_ID}`, roles: ["viewer"], body: { confirmProjectName: "Disposable Project" } });
+  await createLifecyclePrisma({ memberRolesByUser: { [ADMIN_USER_ID]: "viewer" } }).routes.handle(viewerAttempt.context);
+  assert.equal(viewerAttempt.response().statusCode, 403);
 
   // Unadopted projects (organization_id = null) cannot bypass workspace authorization on any lifecycle route.
   const unadopted = createLifecyclePrisma({
@@ -398,7 +522,7 @@ test("workspace isolation blocks unadopted projects, scopes project name uniquen
   for (const req of [
     makeRouteContext({ method: "PATCH", path: `/api/v1/projects/${PROJECT_ID}`, body: { name: "Hijack" } }),
     makeRouteContext({ method: "POST", path: `/api/v1/projects/${PROJECT_ID}/archive`, body: {} }),
-    makeRouteContext({ method: "DELETE", path: `/api/v1/projects/${PROJECT_ID}` })
+    makeRouteContext({ method: "DELETE", path: `/api/v1/projects/${PROJECT_ID}`, body: { confirmProjectName: "Legacy Unadopted" } })
   ]) {
     await unadopted.routes.handle(req.context);
     assert.equal(req.response().statusCode, 404);
